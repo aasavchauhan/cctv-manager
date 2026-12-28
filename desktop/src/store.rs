@@ -19,6 +19,38 @@ pub struct Saved {
     pub secret: String,
     /// Wi-Fi name the device was last found on.
     pub network: String,
+    /// How the device looked at the first sign-in, see camcore::trust.
+    pub trust: String,
+    /// The names of the cameras, from the recorder.
+    pub titles: Vec<String>,
+    /// Joined with an invite: may watch, but not change anything.
+    pub guest: bool,
+    pub port: u16,
+    pub tls: bool,
+    pub seats: Vec<Seat>,
+}
+
+/// One camera from an invite.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Seat {
+    pub number: u32,
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    pub main: String,
+    pub small: String,
+}
+
+/// Someone this PC has invited. The login is kept, so that the invite can be shown again.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Person {
+    pub device: String,
+    pub user: String,
+    pub name: String,
+    /// Encrypted by Windows: password, video port and code.
+    pub secret: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -28,6 +60,11 @@ pub struct Data {
     /// Live view choices, by "device/channel".
     pub shown: BTreeMap<String, bool>,
     pub folder: Option<PathBuf>,
+    /// 0: like Windows, 1: light, 2: dark.
+    pub look: u8,
+    /// Only used to say hello.
+    pub me: String,
+    pub people: Vec<Person>,
 }
 
 pub fn dir() -> PathBuf {
@@ -74,7 +111,8 @@ pub fn log(line: &str) {
     }
     let (y, mo, d, h, mi, s) = crate::onvif::date(crate::onvif::now());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file) {
-        let _ = writeln!(f, "{y}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC  {line}");
+        // In one piece, because several threads write here.
+        let _ = f.write_all(format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC  {line}\n").as_bytes());
     }
 }
 

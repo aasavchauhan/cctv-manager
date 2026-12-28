@@ -82,6 +82,9 @@ https://github.com/matklad/once_cell
 proc-macro2 1.0.113, MIT OR Apache-2.0
 https://github.com/dtolnay/proc-macro2
 
+qrcode 0.15.0, MIT OR Apache-2.0
+https://github.com/kennytm/qrcode-rust
+
 quote 1.0.47, MIT OR Apache-2.0
 https://github.com/dtolnay/quote
 
@@ -158,9 +161,6 @@ https://github.com/jni-rs/jni-sys
 
 libc 0.2.192, MIT OR Apache-2.0
 https://github.com/rust-lang/libc
-
-qrcode 0.15.0, MIT OR Apache-2.0
-https://github.com/kennytm/qrcode-rust
 
 syn 2.0.119, MIT OR Apache-2.0
 https://github.com/dtolnay/syn

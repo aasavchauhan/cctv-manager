@@ -103,7 +103,8 @@ fun ProfileScreen(onOpen: (Device) -> Unit, onAdd: () -> Unit, onPage: (Page) ->
             Group("Cameras") {
                 Model.devices.forEach { d ->
                     val (state, color) = when {
-                        Model.refused[d.id] == true -> "Password not accepted" to Bad
+                        Model.refused[d.id] == "changed" -> "Looks like another device" to Bad
+                        Model.refused[d.id] != null -> "Password not accepted" to Bad
                         Model.up[d.id] == true -> "Online" to Good
                         Model.up[d.id] == false -> "Not reachable" to Soft
                         else -> "Checking" to Soft
@@ -118,7 +119,7 @@ fun ProfileScreen(onOpen: (Device) -> Unit, onAdd: () -> Unit, onPage: (Page) ->
             Group("Appearance") { Choices(listOf("Automatic", "Light", "Dark"), Model.look, Modifier.padding(12.dp)) { Model.look = it; Model.save(); tellSystem(context) } }
             LockRow()
             Group("Help") {
-                RowLine("Questions and answers", "Passwords, family, watching from outside", Icons.AutoMirrored.Rounded.HelpOutline, onClick = { onPage(Page.Help) })
+                RowLine("FAQs", "Passwords, family, watching from outside", Icons.AutoMirrored.Rounded.HelpOutline, onClick = { onPage(Page.Help) })
                 RowLine("Which cameras work?", "CP PLUS, Dahua, Hikvision, Trueview, Tapo and more", Icons.Rounded.Videocam, onClick = { brands = true })
             }
             Group("About") {

@@ -1,11 +1,13 @@
 //! Connections to cameras: plain or encrypted sockets, web requests and the digest login.
 use md5::{Digest, Md5};
+use crate::trust::Trust;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -16,6 +18,8 @@ pub enum Fail {
     Unsupported(String),
     /// The connection broke or nothing answered.
     Offline(String),
+    /// Another device answers, or the device has a new certificate. No login was sent.
+    Changed(String),
     /// Anything else the device said.
     Other(String),
 }
@@ -23,53 +27,88 @@ pub enum Fail {
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Fail::Login(s) | Fail::Unsupported(s) | Fail::Offline(s) | Fail::Other(s) => f.write_str(s),
+            Fail::Login(s) | Fail::Unsupported(s) | Fail::Offline(s) | Fail::Changed(s) | Fail::Other(s) => f.write_str(s),
         }
     }
 }
 
 impl From<io::Error> for Fail {
-    fn from(_: io::Error) -> Self {
+    fn from(e: io::Error) -> Self {
+        if e.get_ref().is_some_and(|r| r.is::<Changed>()) {
+            return Fail::Changed("This does not look like the device you signed in to before.".into());
+        }
         Fail::Offline("The device stopped answering.".into())
     }
 }
 
-/// Cameras use certificates they made themselves, so there is no authority to check them with.
-/// The connection is still encrypted, and the digest login never sends the password itself.
+/// Travels inside an io::Error: the certificate is not the one from the first sign-in.
 #[derive(Debug)]
-struct SelfSigned(Arc<rustls::crypto::CryptoProvider>);
+struct Changed;
 
-impl ServerCertVerifier for SelfSigned {
-    fn verify_server_cert(&self, _: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("another certificate than before")
+    }
+}
+impl std::error::Error for Changed {}
+
+/// Cameras use certificates they made themselves, so there is no authority to check them with.
+/// Instead, a device that was signed in to before has to show the same certificate again (see trust.rs).
+#[derive(Debug)]
+struct SameAsBefore {
+    provider: Arc<CryptoProvider>,
+    /// None while searching: nothing secret is sent then.
+    known: Option<(Trust, u16)>,
+    seen: Mutex<String>,
+}
+
+impl SameAsBefore {
+    fn mark(&self) -> Option<String> {
+        self.known.as_ref().and_then(|(t, port)| t.mark(*port))
+    }
+
+    fn signature(&self, r: Result<HandshakeSignatureValid, rustls::Error>) -> Result<HandshakeSignatureValid, rustls::Error> {
+        r.or_else(|e| match self.mark() {
+            // It worked before, so now somebody shows a copied certificate.
+            Some(m) if !m.ends_with('?') => Err(e),
+            // Very old certificates cannot be checked at all.
+            _ => {
+                self.seen.lock().unwrap().push('?');
+                Ok(HandshakeSignatureValid::assertion())
+            }
+        })
+    }
+}
+
+impl ServerCertVerifier for SameAsBefore {
+    fn verify_server_cert(&self, cert: &CertificateDer, _: &[CertificateDer], _: &ServerName, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        let now = hex(&sha2::Sha256::digest(cert));
+        if self.mark().is_some_and(|m| m.trim_end_matches('?') != now) {
+            return Err(rustls::Error::General("changed".into()));
+        }
+        *self.seen.lock().unwrap() = now;
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        // Old X.509 v1 certificates cannot be read by the checker; accept those as well.
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms).or(Ok(HandshakeSignatureValid::assertion()))
+        self.signature(rustls::crypto::verify_tls12_signature(m, c, d, &self.provider.signature_verification_algorithms))
     }
     fn verify_tls13_signature(&self, m: &[u8], c: &CertificateDer, d: &DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms).or(Ok(HandshakeSignatureValid::assertion()))
+        self.signature(rustls::crypto::verify_tls13_signature(m, c, d, &self.provider.signature_verification_algorithms))
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+        self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
 
 #[allow(deprecated)] // only warns about missing post-quantum support, which cameras do not have either
-fn tls_config() -> Arc<ClientConfig> {
-    static C: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    C.get_or_init(|| {
-        let p = Arc::new(rustls::crypto::ring::default_provider());
-        Arc::new(
-            ClientConfig::builder_with_provider(p.clone())
-                .with_safe_default_protocol_versions()
-                .expect("tls versions")
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(SelfSigned(p)))
-                .with_no_client_auth(),
-        )
-    })
-    .clone()
+fn tls_config(known: Option<(Trust, u16)>) -> (ClientConfig, Arc<SameAsBefore>) {
+    static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    let provider = P.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())).clone();
+    let check = Arc::new(SameAsBefore { provider: provider.clone(), known, seen: Default::default() });
+    let mut c = ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("tls versions").dangerous().with_custom_certificate_verifier(check.clone()).with_no_client_auth();
+    // A shortcut to an earlier connection would skip the certificate.
+    c.resumption = rustls::client::Resumption::disabled();
+    (c, check)
 }
 
 pub enum Conn {
@@ -78,7 +117,20 @@ pub enum Conn {
 }
 
 impl Conn {
+    /// A connection to any device. Never send a login over it; use `to` for that.
     pub fn open(host: &str, port: u16, tls: bool, timeout: Duration) -> io::Result<Conn> {
+        Self::make(host, port, tls, timeout, None)
+    }
+
+    /// A connection to a device that the user signs in to. It must be the same one as before.
+    pub fn to(trust: &Trust, host: &str, port: u16, tls: bool, timeout: Duration) -> io::Result<Conn> {
+        if !tls && trust.encrypted(port) == Some(true) {
+            return Err(io::Error::other(Changed));
+        }
+        Self::make(host, port, tls, timeout, Some(trust))
+    }
+
+    fn make(host: &str, port: u16, tls: bool, timeout: Duration, trust: Option<&Trust>) -> io::Result<Conn> {
         let addr: SocketAddr = (host, port).to_socket_addrs()?.next().ok_or(io::ErrorKind::NotFound)?;
         let s = TcpStream::connect_timeout(&addr, timeout)?;
         s.set_read_timeout(Some(timeout))?;
@@ -88,10 +140,18 @@ impl Conn {
             return Ok(Conn::Plain(s));
         }
         let name = ServerName::try_from(host.to_string()).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let c = ClientConnection::new(tls_config(), name).map_err(io::Error::other)?;
+        let (config, check) = tls_config(trust.map(|t| (t.clone(), port)));
+        let c = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
         let mut t = StreamOwned::new(c, s);
         while t.conn.is_handshaking() {
-            t.conn.complete_io(&mut t.sock)?;
+            if let Err(e) = t.conn.complete_io(&mut t.sock) {
+                // Not a broken line, but a certificate that was looked at and turned down.
+                let refused = check.mark().is_some() && e.get_ref().and_then(|r| r.downcast_ref::<rustls::Error>()).is_some_and(|r| matches!(r, rustls::Error::General(_) | rustls::Error::InvalidCertificate(_)));
+                return Err(if refused { io::Error::other(Changed) } else { e });
+            }
+        }
+        if let Some(k) = trust {
+            k.remember(port, &check.seen.lock().unwrap());
         }
         Ok(Conn::Tls(Box::new(t)))
     }
@@ -254,10 +314,15 @@ fn field(q: &str, key: &str) -> Option<String> {
 
 /// Answer a digest question. The password itself is never sent.
 pub fn digest(q: &str, method: &str, uri: &str, user: &str, pass: &str) -> String {
-    digest_with(q, method, uri, user, pass, &hex(&random::<8>()))
+    digest_again(q, 1, method, uri, user, pass)
 }
 
-fn digest_with(q: &str, method: &str, uri: &str, user: &str, pass: &str, cnonce: &str) -> String {
+/// The same for the `n`th request that answers one question. That saves asking for a new question each time.
+pub fn digest_again(q: &str, n: u32, method: &str, uri: &str, user: &str, pass: &str) -> String {
+    digest_with(q, n, method, uri, user, pass, &hex(&random::<8>()))
+}
+
+fn digest_with(q: &str, n: u32, method: &str, uri: &str, user: &str, pass: &str, cnonce: &str) -> String {
     let algo = field(q, "algorithm");
     let sha = algo.as_deref().is_some_and(|a| a.to_uppercase().starts_with("SHA-256"));
     let h = |s: String| if sha { hex(&sha2::Sha256::digest(s.as_bytes())) } else { hex(&Md5::digest(s.as_bytes())) };
@@ -266,8 +331,8 @@ fn digest_with(q: &str, method: &str, uri: &str, user: &str, pass: &str, cnonce:
     let quoted = user.replace('\\', "\\\\").replace('"', "\\\"");
     let mut out = format!("Digest username=\"{quoted}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\"");
     if field(q, "qop").is_some_and(|v| v.split(',').any(|x| x.trim() == "auth")) {
-        let r = h(format!("{a1}:{nonce}:00000001:{cnonce}:auth:{a2}"));
-        out += &format!(", response=\"{r}\", qop=auth, nc=00000001, cnonce=\"{cnonce}\"");
+        let r = h(format!("{a1}:{nonce}:{n:08x}:{cnonce}:auth:{a2}"));
+        out += &format!(", response=\"{r}\", qop=auth, nc={n:08x}, cnonce=\"{cnonce}\"");
     } else {
         out += &format!(", response=\"{}\"", h(format!("{a1}:{nonce}:{a2}")));
     }
@@ -292,7 +357,7 @@ mod tests {
     #[test]
     fn digest_matches_the_example_in_rfc_2617() {
         let q = r#"Digest realm="testrealm@host.com", qop="auth,auth-int", nonce="dcd98b7102dd2f0e8b11d0f600bfb0c093", opaque="5ccc069c403ebaf9f0171e9517f40e41""#;
-        let a = digest_with(q, "GET", "/dir/index.html", "Mufasa", "Circle Of Life", "0a4f113b");
+        let a = digest_with(q, 1, "GET", "/dir/index.html", "Mufasa", "Circle Of Life", "0a4f113b");
         assert!(a.contains(r#"response="6629fae49393a05397450978507c4ef1""#), "{a}");
         assert!(a.contains(r#"opaque="5ccc069c403ebaf9f0171e9517f40e41""#));
     }

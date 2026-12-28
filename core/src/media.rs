@@ -203,6 +203,8 @@ impl Builder {
             let mut n = head.to_vec();
             n.extend_from_slice(rest);
             self.add(&n);
+        } else if self.data.len() > MAX_PICTURE {
+            self.data.clear(); // no real picture is this big
         } else if !self.data.is_empty() {
             self.data.extend_from_slice(rest);
         }
@@ -224,6 +226,10 @@ impl Builder {
         Some(())
     }
 }
+
+/// Limits, so that a broken or hostile camera cannot fill up the memory.
+const MAX_PICTURE: usize = 8 << 20;
+const MAX_ANSWER: usize = 64 << 10;
 
 /// A playing stream. Call `next` again and again to get the pictures.
 pub struct Session {
@@ -317,7 +323,7 @@ impl Session {
                     200 => Ok(head),
                     401 | 403 => Err(Fail::Login("The camera refused this login.".into())),
                     s => {
-                        crate::log(&format!("video: camera answered {s} to {method} {uri}"));
+                        crate::log(&format!("video: camera answered {s} to {method}"));
                         Err(Fail::Other("This camera is not sending a picture right now.".into()))
                     }
                 };
@@ -363,10 +369,16 @@ impl Session {
             } else if let (Some(b'R'), Some(at)) = (self.buf.first(), self.buf.windows(4).position(|w| w == b"\r\n\r\n")) {
                 let (status, head) = crate::net::split_head(&String::from_utf8_lossy(&self.buf[..at]));
                 let body = head.iter().find(|h| h.0 == "content-length").and_then(|h| h.1.parse::<usize>().ok()).unwrap_or(0);
+                if body > MAX_ANSWER {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 if self.buf.len() >= at + 4 + body {
                     self.buf.drain(..at + 4 + body);
                     return Ok(Some((status, head)));
                 }
+            }
+            if self.buf.len() > 2 * MAX_ANSWER {
+                return Err(io::ErrorKind::InvalidData.into());
             }
             self.more()?;
         }

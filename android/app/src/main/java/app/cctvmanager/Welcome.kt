@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -269,10 +270,10 @@ fun Join(i: Invite, onDone: () -> Unit, onCancel: () -> Unit) {
     val known = Model.devices.any { it.guest && it.user == i.user && it.ip == i.ip }
     BackHandler(!busy, onCancel)
     Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-        Step(if (i.to.isEmpty()) "You're invited" else "Welcome, ${i.to}", if (known) "You have already joined ${i.name}." else "You can watch ${i.channels.size} cameras: ${i.channels.joinToString(", ")}.", buttons = {
+        Step(if (i.to.isEmpty()) "You're invited" else "Welcome, ${i.to}", if (known) "You have already joined ${i.name}." else "You can watch ${i.cameras.size} cameras: ${i.cameras.joinToString(", ") { it.name }}.", buttons = {
             if (known) Big("Watch", Modifier.fillMaxWidth(), onClick = onDone)
             else {
-                Big(if (busy) "Joining" else "Join", Modifier.fillMaxWidth(), code.length == 6, busy) {
+                Big(if (busy) "Joining" else "Join", Modifier.fillMaxWidth(), code.length == i.length, busy) {
                     busy = true
                     problem = null
                     Model.scope.launch {
@@ -284,8 +285,8 @@ fun Join(i: Invite, onDone: () -> Unit, onCancel: () -> Unit) {
             }
         }) {
             if (!known) {
-                OutlinedTextField(code, { t -> code = t.filter { it.isDigit() }.take(6); problem = null }, Modifier.fillMaxWidth(), label = { Text("6-digit code") }, singleLine = true,
-                    supportingText = { Text("The person who invited you can see it in their app.") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+                OutlinedTextField(code, { t -> code = t.filter { it.isLetterOrDigit() }.uppercase().take(i.length); problem = null }, Modifier.fillMaxWidth(), label = { Text("Code with ${i.length} characters") }, singleLine = true,
+                    supportingText = { Text("The person who invited you can see it in their app.") }, keyboardOptions = if (i.length == 6) KeyboardOptions(keyboardType = KeyboardType.NumberPassword) else KeyboardOptions(KeyboardCapitalization.Characters, autoCorrectEnabled = false))
                 problem?.let { Note(it, Modifier.padding(top = 12.dp), Bad) }
                 Spacer(Modifier.height(26.dp))
             }

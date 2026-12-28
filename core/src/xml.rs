@@ -28,6 +28,22 @@ pub fn declarations() -> String {
     PREFIXES.iter().map(|(p, u)| format!(" xmlns:{p}=\"{u}\"")).collect()
 }
 
+/// Real answers are about 10 levels deep. Thousands of levels are an attack: reading them would use up the stack.
+fn shallow(s: &str) -> bool {
+    let (b, mut deep) = (s.as_bytes(), 0i32);
+    for (i, c) in b.iter().enumerate() {
+        match (c, b.get(i + 1)) {
+            (b'<', Some(b'/')) | (b'/', Some(b'>')) => deep -= 1,
+            (b'<', Some(n)) if n.is_ascii_alphabetic() || *n == b'_' || *n >= 128 => deep += 1,
+            _ => {}
+        }
+        if deep > 64 {
+            return false;
+        }
+    }
+    true
+}
+
 impl El {
     pub fn new(ns: &str, name: &str) -> El {
         El { ns: ns.into(), name: name.into(), ..Default::default() }
@@ -39,6 +55,9 @@ impl El {
 
     /// Parse a document. Document type declarations are refused by the parser's defaults.
     pub fn parse(s: &str) -> Option<El> {
+        if !shallow(s) {
+            return None;
+        }
         let doc = roxmltree::Document::parse(s).ok()?;
         Some(Self::from_node(doc.root_element()))
     }
@@ -112,5 +131,19 @@ impl El {
         let attrs: String = self.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect();
         let kids: String = self.kids.iter().map(El::write).collect();
         format!("<{tag}{decl}{attrs}>{}{kids}</{tag}>", escape(&self.text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_endless_nesting() {
+        let n = 20_000;
+        assert!(El::parse(&format!("{}{}", "<a>".repeat(n), "</a>".repeat(n))).is_none());
+        assert!(El::parse(&"<a>".repeat(n)).is_none());
+        let wide = format!("<a>{}</a>", "<b/><c x='1'>t</c>".repeat(500));
+        assert_eq!(El::parse(&wide).unwrap().kids.len(), 1000);
     }
 }

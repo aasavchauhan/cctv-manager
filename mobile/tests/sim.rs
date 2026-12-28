@@ -111,6 +111,18 @@ fn settings_through_the_bridge() {
 
 #[test]
 #[ignore]
+fn microphone_settings() {
+    let _s = sim(18280, "cam.h264", &[]);
+    let cam = open(18280)["cam"].clone();
+    let mic = || ask("mic", json!({"cam": cam, "channel": 1}));
+    assert_eq!(mic(), json!({"on": true, "volume": 50}));
+    ask("set_mic", json!({"cam": cam, "channel": 1, "on": false}));
+    ask("set_mic", json!({"cam": cam, "channel": 1, "volume": 72.4}));
+    assert_eq!(mic(), json!({"on": false, "volume": 72}));
+}
+
+#[test]
+#[ignore]
 fn recorder_lists_old_video() {
     let _s = sim(18220, "cam.h264", &["--plain", "--channels", "4", "--model", "CP-UNR-104F1"]);
     let c = open(18220);
@@ -139,30 +151,37 @@ fn family_can_join_watch_and_be_removed() {
     let cam = c["cam"].clone();
     let people = || ask("members", json!({"cam": cam}));
     assert_eq!(people().as_array().unwrap().len(), 1);
-    let door = ask("invite", json!({"cam": cam, "user": "cm_mom7", "pass": "Abcd-1234-efgh", "memo": "Mom & Dad é", "profile": c["channels"][0]["streams"][0]["profile"]}));
-    assert_eq!(door, json!({"port": 18240, "tls": true, "rtsp": 18241}));
+    let door = ask("invite", json!({"cam": cam, "name": "Mom & Dad é", "profile": c["channels"][0]["streams"][0]["profile"]}));
+    assert_eq!((&door["port"], &door["tls"], &door["rtsp"]), (&json!(18240), &json!(true), &json!(18241)));
+    let user = door["user"].as_str().unwrap();
+    assert!(user.starts_with("cm_momdad"), "{user}");
 
-    let path = "path:18241:/cam/realmonitor?channel=2&subtype=1";
-    let mut login = json!({"ip": "127.0.0.1", "port": 18240, "tls": true, "user": "cm_mom7", "pass": "Abcd-1234-efgh", "profile": path});
+    // The owner makes a link, the family member reads it.
+    let made = ask("make_link", json!({"name": "Recorder", "ip": "127.0.0.1", "port": 18240, "tls": true, "rtsp": 18241, "user": user, "pass": door["pass"], "to": "Mom", "trust": c["trust"], "cameras": [{"number": 2, "name": "Shop", "w": 1280, "h": 720}]}));
+    let read = ask("read_link", json!({"link": made["link"]}));
+    let pass = ask("open_link", json!({"link": made["link"], "code": made["code"]}));
+    assert_eq!((&pass, read["cameras"][0]["name"].as_str()), (&door["pass"], Some("Shop")));
+    assert!(read["trust"].as_str().unwrap().starts_with("18240 "), "the invite tells how the recorder looks");
+    let path = read["cameras"][0]["small"].as_str().unwrap();
+    let login = json!({"ip": read["ip"], "port": read["port"], "tls": read["tls"], "user": user, "pass": pass, "profile": path, "trust": read["trust"]});
     let mom = ask("join", login.clone());
     let s = ask("play", json!({"cam": mom["cam"], "profile": path, "sound": true}));
     check_video(&s, "h264", 30);
     assert_eq!(ask("recordings", json!({"cam": mom["cam"], "channel": 2, "day": "2026-12-28"})).as_array().unwrap().len(), 6);
     let old = ask("play", json!({"cam": mom["cam"], "profile": path, "channel": 2, "from": "2026-12-28 03:10:00"}));
     check_video(&old, "h264", 15);
-    let no: Value = serde_json::from_str(&answer("invite", &json!({"cam": mom["cam"], "user": "x", "pass": "Abcd-1234", "memo": "", "profile": path}).to_string())).unwrap();
+    let no: Value = serde_json::from_str(&answer("invite", &json!({"cam": mom["cam"], "name": "x", "profile": path}).to_string())).unwrap();
     assert!(no["error"].is_string(), "a guest cannot invite others");
 
     let p = people();
-    assert_eq!((&p[1]["name"], &p[1]["memo"], &p[1]["admin"], &p[1]["online"]), (&json!("cm_mom7"), &json!("Mom & Dad é"), &json!(false), &json!(true)));
+    assert_eq!((&p[1]["name"], &p[1]["memo"], &p[1]["admin"], &p[1]["online"]), (&json!(user), &json!("Mom & Dad é"), &json!(false), &json!(true)));
     let l = ask("logins", json!({"cam": cam, "from": "2020-01-01 00:00:00", "to": "2099-01-01 00:00:00"}));
     let l = l.as_array().unwrap();
-    assert_eq!(l.iter().filter(|x| x["user"] == "cm_mom7").count(), 1, "many requests are one visit: {l:?}");
+    assert_eq!(l.iter().filter(|x| x["user"] == user).count(), 1, "many requests are one visit: {l:?}");
     assert!(l.windows(2).all(|w| w[0]["time"].as_str() >= w[1]["time"].as_str()));
 
-    ask("uninvite", json!({"cam": cam, "user": "cm_mom7"}));
+    ask("uninvite", json!({"cam": cam, "user": user}));
     assert_eq!(people().as_array().unwrap().len(), 1);
-    login["pass"] = json!("Abcd-1234-efgh");
     let gone: Value = serde_json::from_str(&answer("join", &login.to_string())).unwrap();
     assert_eq!(gone["kind"], "login", "a removed person cannot come back");
 }
@@ -174,4 +193,60 @@ fn makes_a_qr_code() {
     let dots = q["dots"].as_str().unwrap();
     assert_eq!(dots.len(), n * n);
     assert!(dots.starts_with("11111110"), "starts with the corner mark");
+}
+
+/// Older recorders accept each login question once and cannot filter their history.
+#[test]
+#[ignore]
+fn strict_recorders_work_too() {
+    let _s = sim(18270, "cam.h264", &["--strict", "--people", "--channels", "2", "--model", "CP-UNR-104F1"]);
+    let c = open(18270);
+    for _ in 0..3 {
+        assert_eq!(ask("members", json!({"cam": c["cam"]})).as_array().unwrap().len(), 3);
+    }
+    let l = ask("logins", json!({"cam": c["cam"], "from": "2020-01-01 00:00:00", "to": "2099-01-01 00:00:00"}));
+    assert!(l.as_array().unwrap().iter().any(|x| x["user"] == "cm_mom4"));
+    assert_eq!(ask("logins", json!({"cam": c["cam"], "from": "2020-01-01 00:00:00", "to": "2020-01-02 00:00:00"})), json!([]));
+}
+
+/// The recorder at home opens port 443 but never answers settings questions there. That must not cost 8 seconds.
+#[test]
+#[ignore]
+fn a_door_that_never_answers_costs_little_time() {
+    let _s = sim(18250, "cam.h264", &["--open-settings", "18252"]);
+    let ask_in = |trust: &Value| {
+        let t = std::time::Instant::now();
+        let c = ask("connect", json!({"ip": "127.0.0.1", "xaddr": "http://127.0.0.1:18252/onvif/device_service", "user": "admin", "pass": "p@ss w/rd#1", "trust": trust}));
+        (c, t.elapsed().as_millis())
+    };
+    let (c, first) = ask_in(&json!(""));
+    let (again, second) = ask_in(&c["trust"]);
+    println!("first {first} ms, then {second} ms");
+    assert!(first < 4000 && second < 1500, "{first} ms, then {second} ms");
+    assert!(c["trust"].as_str().unwrap().contains("door http 18252 /onvif/device_service") && again["trust"] == c["trust"]);
+}
+
+/// Another device at the same address, or somebody in between, must never get to see a login.
+#[test]
+#[ignore]
+fn another_certificate_stops_the_login() {
+    let d = std::env::var("SIM_DIR").unwrap();
+    let trust = {
+        let _s = sim(18260, "cam.h264", &[]);
+        let c = open(18260);
+        let s = ask("play", json!({"cam": c["cam"], "profile": c["channels"][0]["streams"][0]["profile"]}));
+        ask("stop", json!({ "stream": s["stream"] }));
+        s["trust"].clone()
+    };
+    assert_eq!(trust.as_str().unwrap().lines().count(), 3, "settings door, its certificate and the one of the video: {trust}");
+    let connect = |xaddr: &str| -> Value {
+        serde_json::from_str(&answer("connect", &json!({"ip": "127.0.0.1", "xaddr": xaddr, "user": "admin", "pass": "p@ss w/rd#1", "trust": trust}).to_string())).unwrap()
+    };
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let _s = sim(18260, "cam.h264", &["--other-cert", &format!("{d}/cert2.pem"), &format!("{d}/key2.pem")]);
+    let r = connect("https://127.0.0.1:18260/onvif/device_service");
+    assert_eq!(r["kind"], "changed", "{r}");
+    // Not even when an open door is offered instead.
+    let r = connect("http://127.0.0.1:18260/onvif/device_service");
+    assert_eq!(r["kind"], "changed", "{r}");
 }

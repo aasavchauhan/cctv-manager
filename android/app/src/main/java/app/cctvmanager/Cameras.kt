@@ -90,6 +90,9 @@ fun AddScreen(onBack: () -> Unit) {
 
 @Composable
 fun SignIn(ip: String, xaddr: String, model: String, others: List<Found>, old: Device?, onDone: () -> Unit) {
+    if (old != null && Model.refused[old.id] == "changed") return Ask("Is this still ${old.name}?",
+        "Its digital ID is not the one from your first sign-in, so the app has not sent your password. This is normal after an update, a reset or a replacement. If none of that happened, choose Cancel and check your network.",
+        "Yes, it is mine", danger = true, onNo = onDone) { Model.scope.launch { Model.accept(old) }; onDone() }
     var busy by remember { mutableStateOf(false) }
     ModalBottomSheet({ if (!busy) onDone() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = Card) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 22.dp).padding(bottom = 18.dp), Arrangement.spacedBy(12.dp)) {

@@ -155,8 +155,9 @@ fun BoxScope.Cover(player: Player, onLogin: () -> Unit) {
             when {
                 playing -> {}
                 login -> {
-                    Text("The password was not accepted", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                    Spacer(Modifier.height(10.dp)); Big("Sign in", onClick = onLogin)
+                    val changed = Model.refused[player.source.device.id] == "changed"
+                    Text(if (changed) "This does not look like the same device" else "The password was not accepted", style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                    Spacer(Modifier.height(10.dp)); Big(if (changed) "Look into it" else "Sign in", onClick = onLogin)
                 }
                 player.state == Player.Phase.Failed -> {
                     Text(player.message, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)

@@ -242,11 +242,17 @@ pub fn mac_of(_: &str) -> String {
 /// Wi-Fi name, so the app can say which network the cameras were on.
 #[cfg(windows)]
 pub fn wifi() -> String {
-    let mut c = std::process::Command::new("netsh");
+    let mut c = std::process::Command::new(windows("System32\\netsh.exe"));
     c.args(["wlan", "show", "interfaces"]);
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
     let out = c.output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
     out.lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim() == "SSID").map(|(_, v)| v.trim().to_string()).unwrap_or_default()
+}
+
+/// The full address of a program that comes with Windows. A bare name could start a copy that somebody put next to this app.
+#[cfg(windows)]
+pub fn windows(program: &str) -> std::path::PathBuf {
+    std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or("C:\\Windows".into())).join(program)
 }
 
 #[cfg(test)]

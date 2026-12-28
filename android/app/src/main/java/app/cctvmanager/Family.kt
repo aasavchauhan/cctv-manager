@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,15 +72,99 @@ import androidx.compose.ui.unit.sp
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlinx.coroutines.async
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
 private data class Member(val user: String, val name: String, val owner: Boolean, val online: Boolean?, val invited: Person?)
-private data class Visit(val user: String, val time: String)
-private data class Everyone(val members: List<Member>, val visits: List<Visit>?)
+data class Account(val user: String, val memo: String, val owner: Boolean, val online: Boolean?)
+data class Visit(val user: String, val time: String)
+
+/** What is known about the people of one recorder. [since] and [until]: the days that [visits] covers. */
+data class Everyone(val accounts: List<Account>? = null, val visits: List<Visit> = emptyList(), val since: LocalDate? = null, val until: LocalDate? = null, val history: Boolean = true)
+
+/** The recorder keeps the accounts and the login history. The phone keeps a copy, so that the page is there at once and only news is asked for. */
+object People {
+    private val all = mutableStateMapOf<String, Everyone>()
+    private val busy = ConcurrentHashMap<String, Mutex>()
+
+    fun of(d: Device): Everyone = all[d.id] ?: Everyone()
+
+    private fun set(d: Device, e: Everyone) {
+        if (Model.devices.none { it.id == d.id }) return
+        all[d.id] = e
+    }
+
+    private suspend fun load(d: Device) {
+        if (all[d.id] != null) return
+        set(d, withContext(Dispatchers.IO) {
+            runCatching {
+                val o = JSONObject(Model.cache("${d.id}-people.json").readText())
+                Everyone(o.getJSONArray("accounts").objects().map { Account(it.getString("user"), it.getString("memo"), it.getBoolean("owner"), null) }, o.getJSONArray("visits").objects().map { Visit(it.getString("user"), it.getString("time")) },
+                    LocalDate.parse(o.getString("since")), LocalDate.parse(o.getString("until")))
+            }.getOrElse { Everyone() }
+        })
+    }
+
+    private suspend fun keep(d: Device) = withContext(Dispatchers.IO) {
+        val e = of(d)
+        if (e.accounts != null && e.since != null) runCatching {
+            Model.cache("${d.id}-people.json").writeText(JSONObject().put("accounts", JSONArray(e.accounts.map { JSONObject().put("user", it.user).put("memo", it.memo).put("owner", it.owner) }))
+                .put("visits", JSONArray(e.visits.map { JSONObject().put("user", it.user).put("time", it.time) })).put("since", "${e.since}").put("until", "${e.until}").toString())
+        }
+    }
+
+    private suspend fun visits(d: Device, from: LocalDate, to: LocalDate) {
+        val new = (Model.ask(d, "logins", "from" to "$from 00:00:00", "to" to "$to 23:59:59") as JSONArray).objects().map { Visit(it.getString("user"), it.getString("time")) }
+        val e = of(d)
+        val first = "${LocalDate.now().minusDays(30)}"
+        // Several logins within ten minutes are one visit.
+        set(d, e.copy(visits = (new + e.visits).distinctBy { it.user + it.time.take(15) }.filter { it.time >= first }.sortedByDescending { it.time }, since = listOfNotNull(e.since, from).min(), until = LocalDate.now()))
+    }
+
+    /** Asks for the accounts, and for the history from the newest day back. Each part shows as soon as it is there. */
+    suspend fun refresh(d: Device) = busy.getOrPut(d.id) { Mutex() }.withLock {
+        load(d)
+        coroutineScope {
+            launch {
+                val list = (Model.ask(d, "members") as JSONArray).objects().map { Account(it.getString("name"), it.getString("memo"), it.getBoolean("admin"), if (it.isNull("online")) null else it.getBoolean("online")) }
+                set(d, of(d).copy(accounts = list))
+            }
+            launch {
+                try {
+                    val today = LocalDate.now()
+                    // One day more on both sides, because the recorder's clock may be off.
+                    visits(d, of(d).until?.minusDays(1) ?: today.minusDays(2), today.plusDays(1))
+                    val since = of(d).since
+                    if (since != null && since > today.minusDays(30)) visits(d, today.minusDays(30), since)
+                } catch (e: CoreError) {
+                    if (e.kind == "unsupported") set(d, of(d).copy(history = false))
+                    else if (e.kind == "login" || e.kind == "changed") throw e
+                }
+            }
+        }
+        keep(d)
+    }
+
+    /** For the home page: who else watched last. */
+    fun lastVisitor(d: Device): String? {
+        val e = of(d)
+        val people = members(d, e)
+        return e.visits.firstOrNull { v -> v.user != d.user && people.any { it.user == v.user } }?.let { v -> "${people.first { it.user == v.user }.name} watched ${ago(v.time)}" }
+    }
+}
+
+private fun members(d: Device, e: Everyone) = e.accounts.orEmpty().map { a ->
+    val p = Model.people.firstOrNull { it.device == d.id && it.user == a.user }
+    val me = Model.myName.takeIf { a.user == d.user && it.isNotBlank() }
+    Member(a.user, me ?: p?.name ?: a.memo.takeIf { a.user.startsWith("cm_") && it.isNotBlank() } ?: a.user, a.owner, a.online, p)
+}
 
 /** "today 21:14". The recorder writes its own local time. */
 private fun ago(time: String): String {
@@ -92,28 +177,6 @@ private fun ago(time: String): String {
         else -> day.format(DateTimeFormatter.ofPattern("d MMM", Locale.getDefault())) + " $clock"
     }
 }
-
-private suspend fun everyone(d: Device): Everyone = coroutineScope {
-    val visits = async {
-        try {
-            (Model.ask(d, "logins", "from" to "${LocalDate.now().minusDays(30)} 00:00:00", "to" to "${LocalDate.now().plusDays(1)} 00:00:00") as JSONArray).objects().map { Visit(it.getString("user"), it.getString("time")) }
-        } catch (e: Exception) { plain(e); null }
-    }
-    val members = (Model.ask(d, "members") as JSONArray).objects().map { m ->
-        val user = m.getString("name")
-        val p = Model.people.firstOrNull { it.device == d.id && it.user == user }
-        val owner = m.getBoolean("admin")
-        val me = Model.myName.takeIf { user == d.user && it.isNotBlank() }
-        Member(user, me ?: p?.name ?: m.getString("memo").takeIf { user.startsWith("cm_") && it.isNotBlank() } ?: user, owner, if (m.isNull("online")) null else m.getBoolean("online"), p)
-    }
-    Everyone(members, visits.await())
-}
-
-/** For the home page: who else watched last. */
-suspend fun lastVisitor(d: Device): String? = try {
-    val e = everyone(d)
-    e.visits?.firstOrNull { v -> v.user != d.user && e.members.any { it.user == v.user } }?.let { v -> "${e.members.first { it.user == v.user }.name} watched ${ago(v.time)}" }
-} catch (e: Exception) { plain(e); null }
 
 @Composable
 fun FamilyScreen(onAdd: () -> Unit) {
@@ -128,7 +191,6 @@ fun FamilyScreen(onAdd: () -> Unit) {
 @Composable
 private fun Family(d: Device) {
     var round by remember { mutableIntStateOf(0) }
-    var all by remember { mutableStateOf<Everyone?>(null) }
     var problem by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var inviting by remember { mutableStateOf(false) }
@@ -136,10 +198,11 @@ private fun Family(d: Device) {
     val near = Model.near[d.id] == true
     LaunchedEffect(d.id, d.pass, round, Model.network) {
         loading = true
-        try { all = everyone(d); problem = null } catch (e: Exception) { problem = plain(e) }
+        try { People.refresh(d); problem = null } catch (e: Exception) { problem = plain(e) }
         loading = false
     }
-    val e = all
+    val e = People.of(d)
+    val members = members(d, e)
     LazyColumn(Modifier.fillMaxSize().statusBarsPadding(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             Title("Family") {
@@ -147,16 +210,19 @@ private fun Family(d: Device) {
             }
         }
         problem?.let { item { Note(it, Modifier.padding(horizontal = 16.dp).padding(bottom = 16.dp), Bad) } }
-        if (e != null) {
-            val guests = e.members.filter { !it.owner }
+        if (e.accounts == null && loading) item {
+            Group(modifier = Modifier.padding(horizontal = 16.dp)) { repeat(2) { Box(Modifier.padding(16.dp).fillMaxWidth().height(44.dp).clip(RoundedCornerShape(12.dp)).shimmer()) } }
+        }
+        if (e.accounts != null) {
+            val guests = members.filter { !it.owner }
             item {
                 Group(modifier = Modifier.padding(horizontal = 16.dp)) {
-                    (e.members.filter { it.owner } + guests).forEach { m ->
-                        val last = e.visits?.firstOrNull { it.user == m.user }
+                    (members.filter { it.owner } + guests).forEach { m ->
+                        val last = e.visits.firstOrNull { it.user == m.user }
                         PersonRow(m, when {
                             m.online == true -> "Watching now"
                             last != null -> "Last seen ${ago(last.time)}"
-                            e.visits == null -> if (m.owner) "Owner" else "Can watch"
+                            !e.history || e.since == null || e.since > LocalDate.now().minusDays(29) -> if (m.owner) "Owner" else "Can watch"
                             m.invited != null -> "Has not joined yet"
                             else -> "Not seen in the last 30 days"
                         }) { open = m }
@@ -170,14 +236,14 @@ private fun Family(d: Device) {
                     else if (guests.isEmpty()) Text("Each person gets a login of their own. It can watch, but not change anything, and you can take it back at any time.", color = Soft, style = MaterialTheme.typography.bodyMedium)
                 }
             }
-            if (e.visits == null) item { Text("This recorder does not share its login history.", Modifier.padding(horizontal = 20.dp), color = Soft, style = MaterialTheme.typography.bodyMedium) }
+            if (!e.history) item { Text("This recorder does not share its login history.", Modifier.padding(horizontal = 20.dp), color = Soft, style = MaterialTheme.typography.bodyMedium) }
             else if (e.visits.isNotEmpty()) {
                 item { Text("Activity in the last 30 days", Modifier.padding(start = 20.dp, top = 10.dp, bottom = 4.dp), color = Soft, style = MaterialTheme.typography.labelMedium) }
                 items(e.visits.take(60)) { v ->
-                    val m = e.members.firstOrNull { it.user == v.user }
+                    val m = members.firstOrNull { it.user == v.user }
                     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(9.dp).clip(CircleShape).background(color(v.user, m?.owner == true)))
-                        Text(m?.name ?: "${v.user} (removed)", Modifier.weight(1f).padding(start = 14.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(m?.name ?: "${formerName(v.user)} (removed)", Modifier.weight(1f).padding(start = 14.dp), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(ago(v.time), color = Soft, style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -185,7 +251,7 @@ private fun Family(d: Device) {
         }
     }
     if (inviting) InviteSheet(d, null) { inviting = false; round++ }
-    open?.let { m -> MemberSheet(d, m, all?.visits.orEmpty().filter { it.user == m.user }, near) { open = null; round++ } }
+    open?.let { m -> MemberSheet(d, m, e.visits.filter { it.user == m.user }, near) { open = null; round++ } }
 }
 
 private fun color(user: String, owner: Boolean) = if (owner) SHADES[0] else SHADES[1 + Math.floorMod(user.hashCode(), SHADES.size - 1)]
@@ -264,7 +330,7 @@ private fun InviteSheet(d: Device, old: Person?, onDone: () -> Unit) {
                     Qr(link)
                     Text("Let ${p.name} point their phone's camera at this picture, or send the link.", color = Soft, textAlign = TextAlign.Center)
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Raised).padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("${code.take(3)} ${code.drop(3)}", style = MaterialTheme.typography.headlineMedium.copy(letterSpacing = 3.sp))
+                        Text("${code.take(4)} ${code.drop(4)}", style = MaterialTheme.typography.headlineMedium.copy(letterSpacing = 3.sp))
                         Text("Tell ${p.name} this code yourself. The invite opens only with it.", color = Soft, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     }
                     Big("Send the link", Modifier.fillMaxWidth()) {
@@ -329,3 +395,6 @@ fun LockScreen(onOpen: () -> Unit) {
         Big("Unlock") { go() }
     }
 }
+
+/** A name for somebody whose account is gone: "cm_asha69" was made for Asha. */
+private fun formerName(user: String) = user.removePrefix("cm_").trimEnd { it.isDigit() }.takeIf { user.startsWith("cm_") && it.isNotEmpty() }?.replaceFirstChar { it.uppercase() } ?: user

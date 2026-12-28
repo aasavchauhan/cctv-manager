@@ -1,13 +1,14 @@
 //! ONVIF: the common language IP cameras use for their settings.
-use crate::net::{digest, is_open, random, read_reply, Conn, Fail, Reply};
+use crate::net::{digest_again, is_open, random, read_reply, Conn, Fail, Reply};
+use crate::trust::{Door, Trust};
 use crate::xml::{declarations, escape, El, TDS, TIMG, TR2, TRT};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, Fail>;
 
@@ -28,6 +29,24 @@ pub struct Camera {
     /// Device clock minus PC clock, in seconds.
     pub clock_gap: i64,
     web: Arc<OnceLock<(u16, bool)>>,
+    pub trust: Trust,
+    login: Arc<Mutex<Logins>>,
+}
+
+/// How each door wants to be answered. Known answers save one round trip and one handshake for every request.
+#[derive(Debug, Default)]
+struct Logins {
+    ways: BTreeMap<(u16, bool), Way>,
+    /// Known answers that were turned down. After two, every request asks for a fresh question.
+    misses: u32,
+}
+
+#[derive(Debug, Clone)]
+enum Way {
+    /// The question, and how often it was answered already.
+    Digest(String, u32),
+    /// A signed line inside the message itself.
+    Token,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -209,40 +228,96 @@ fn open_reply(r: &Reply) -> Res<El> {
 }
 
 impl Camera {
-    /// Find the address that works. Some recorders advertise https but only answer on http.
-    pub fn connect(host: &str, xaddr: &str, user: &str, pass: &str) -> Res<Camera> {
+    fn blank(host: &str, base: Base, trust: &Trust) -> Camera {
+        let services = [(TDS.to_string(), base.path.clone())].into();
+        Camera { host: host.into(), user: String::new(), pass: String::new(), base, services, clock_gap: 0, web: Default::default(), trust: trust.clone(), login: Default::default() }
+    }
+
+    /// See whether ONVIF answers here. The clock is the one thing that everybody may ask.
+    fn knock(mut self, tries: u32) -> Res<Camera> {
+        let mut last = Fail::Offline("No answer from this device. Check that it has power and is on the same network.".into());
+        for _ in 0..tries {
+            match self.post(&self.base.path, "<tds:GetSystemDateAndTime/>", Duration::from_secs(4)).and_then(|r| open_reply(&r)) {
+                Ok(e) => {
+                    self.clock_gap = utc(&e).map(|t| t - now()).unwrap_or(0);
+                    return Ok(self);
+                }
+                Err(Fail::Login(_)) => return Ok(self),
+                Err(e @ Fail::Changed(_)) => return Err(e),
+                Err(Fail::Offline(_)) => {}
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Try all usual doors at once. An encrypted one is preferred, but some recorders open that door
+    /// and never answer behind it, so it gets only a short head start.
+    fn look(host: &str, xaddr: &str, trust: &Trust) -> Res<Camera> {
         let path = "/onvif/device_service".to_string();
         let mut tries = vec![];
         if let Some((scheme, port, p)) = split_url(xaddr) {
             let tls = scheme == "https";
             tries.push(Base { tls, port: port.unwrap_or(if tls { 443 } else { 80 }), path: p });
         }
-        // 2020 is TP-Link's port, 8899 is common in cheap Wi-Fi cameras. The encrypted one is preferred.
+        // 2020 is TP-Link's port, 8899 is common in cheap Wi-Fi cameras.
         let usual = [(true, 443), (false, 80), (false, 2020), (false, 8080), (false, 8899)];
         for b in usual.map(|(tls, port)| Base { tls, port, path: path.clone() }) {
             if !tries.contains(&b) {
                 tries.push(b);
             }
         }
-        let jobs: Vec<_> = tries.into_iter().map(|base| {
-            let mut cam = Camera { host: host.into(), user: String::new(), pass: String::new(), base, services: BTreeMap::new(), clock_gap: 0, web: Default::default() };
-            std::thread::spawn(move || {
-                cam.services.insert(TDS.into(), cam.base.path.clone());
-                for _ in 0..2 {
-                    match cam.post(&cam.base.path, "<tds:GetSystemDateAndTime/>", Duration::from_secs(4)).and_then(|r| open_reply(&r)) {
-                        Ok(e) => {
-                            cam.clock_gap = utc(&e).map(|t| t - now()).unwrap_or(0);
-                            return Some(cam);
-                        }
-                        Err(Fail::Login(_)) => return Some(cam),
-                        Err(_) => {}
-                    }
+        tries.retain(|b| b.tls || trust.encrypted(b.port) != Some(true));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut sealed = tries.iter().filter(|b| b.tls).count();
+        for b in tries {
+            let (tx, cam) = (tx.clone(), Self::blank(host, b, trust));
+            std::thread::spawn(move || tx.send((cam.base.tls, cam.knock(2))));
+        }
+        drop(tx);
+        let (mut open, mut why, mut end) = (None, None, None);
+        loop {
+            let left = end.map(|e: Instant| e.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_secs(20));
+            let Ok((tls, r)) = rx.recv_timeout(left) else { break };
+            sealed -= tls as usize;
+            match r {
+                Ok(c) if tls => return Ok(c),
+                Ok(c) => {
+                    end = end.or(Some(Instant::now() + Duration::from_millis(1200)));
+                    open = open.or(Some(c));
                 }
-                None
-            })
-        }).collect();
-        let mut cam = jobs.into_iter().filter_map(|j| j.join().ok().flatten()).next()
-            .ok_or_else(|| Fail::Offline("No answer from this device. Check that it has power and is on the same network.".into()))?;
+                Err(e @ Fail::Changed(_)) => return Err(e),
+                Err(e) => why = why.or(Some(e)),
+            }
+            if sealed == 0 && open.is_some() {
+                break;
+            }
+        }
+        open.ok_or_else(|| why.unwrap_or(Fail::Offline("No answer from this device. Check that it has power and is on the same network.".into())))
+    }
+
+    /// Sign in. `trust` is what is known about the device from before; it is filled in the first time.
+    pub fn connect(host: &str, xaddr: &str, user: &str, pass: &str, trust: &Trust) -> Res<Camera> {
+        let began = Instant::now();
+        // The settings of some recorders are not encrypted, but their web page is. Its certificate shows that this is still the same device.
+        if let (Some(false), Some(port)) = (trust.door().map(|d| d.tls), trust.sealed_port()) {
+            Conn::to(trust, host, port, true, Duration::from_secs(5))?;
+        }
+        let known = trust.door().map(|d| (d.tls, Self::blank(host, Base { tls: d.tls, port: d.port, path: d.path }, trust).knock(2)));
+        let mut cam = match known {
+            Some((_, Ok(c))) => c,
+            Some((_, Err(e @ Fail::Changed(_)))) => return Err(e),
+            // Never swap an encrypted door for an open one: somebody could block it to make that happen.
+            Some((true, Err(e))) => return Err(e),
+            _ => Self::look(host, xaddr, trust)?,
+        };
+        if !cam.base.tls && trust.sealed_port().is_none() && is_open(host, 443, 700) {
+            let _ = Conn::to(trust, host, 443, true, Duration::from_secs(3));
+        }
+        if !cam.base.tls {
+            trust.remember(cam.base.port, "plain");
+        }
+        trust.set_door(Door { tls: cam.base.tls, port: cam.base.port, path: cam.base.path.clone() });
         let ask = "<tds:GetServices><tds:IncludeCapability>false</tds:IncludeCapability></tds:GetServices>";
         let first = cam.call(TDS, ask);
         (cam.user, cam.pass) = (user.into(), pass.into());
@@ -255,35 +330,81 @@ impl Camera {
                 cam.services.insert(s.str("Namespace").into(), p);
             }
         }
+        crate::log(&format!("connected in {} ms", began.elapsed().as_millis()));
         Ok(cam)
     }
 
-    fn post(&self, path: &str, body: &str, wait: Duration) -> Res<Reply> {
-        let mut c = Conn::open(&self.host, self.base.port, self.base.tls, wait)?;
-        let mut buf = vec![];
-        let mut send = |c: &mut Conn, auth: &str, head: &str| -> Res<Reply> {
-            let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope{}><s:Header>{head}</s:Header><s:Body>{body}</s:Body></s:Envelope>", declarations());
-            let req = format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: {}\r\n{auth}\r\n{xml}", self.host, xml.len());
-            c.write_all(req.as_bytes())?;
+    /// Ask one thing over the web. `make` builds the request around the login: a header line, or a part of the message.
+    fn send(&self, (port, tls): (u16, bool), (method, path): (&str, &str), wait: Duration, make: &dyn Fn(&str, &str) -> String) -> Res<Reply> {
+        let began = Instant::now();
+        let r = self.send_now((port, tls), (method, path), wait, make);
+        let ms = began.elapsed().as_millis();
+        if ms > 1500 && r.is_ok() {
+            // Without the question itself: it can hold names.
+            crate::log(&format!("slow: {method} {} took {ms} ms", path.split('?').next().unwrap_or("")));
+        }
+        r
+    }
+
+    fn send_now(&self, (port, tls): (u16, bool), (method, path): (&str, &str), wait: Duration, make: &dyn Fn(&str, &str) -> String) -> Res<Reply> {
+        let open = || Conn::to(&self.trust, &self.host, port, tls, wait);
+        let (mut c, mut buf) = (open()?, vec![]);
+        let mut go = |c: &mut Conn, auth: &str, head: &str| -> Res<Reply> {
+            c.write_all(make(auth, head).as_bytes())?;
             c.flush()?;
             Ok(read_reply(c, &mut buf, wait)?)
         };
-        let r = send(&mut c, "", "")?;
         if self.user.is_empty() {
+            return go(&mut c, "", "");
+        }
+        let key = (port, method == "POST");
+        let sign = |q: &str, n: u32| format!("Authorization: {}\r\n", digest_again(q, n, method, path, &self.user, &self.pass));
+        let token = || token(&self.user, &self.pass, self.clock_gap);
+        let refused = |r: &Reply| r.status == 401 || String::from_utf8_lossy(&r.body).contains("NotAuthorized");
+        let closing = |r: &Reply| r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+        let known = {
+            let mut l = self.login.lock().unwrap();
+            let w = (l.misses < 2).then(|| l.ways.get_mut(&key)).flatten();
+            w.map(|w| {
+                if let Way::Digest(_, n) = w {
+                    *n += 1;
+                }
+                w.clone()
+            })
+        };
+        let r = match &known {
+            Some(Way::Digest(q, n)) => go(&mut c, &sign(q, *n), "")?,
+            Some(Way::Token) => go(&mut c, "", &token())?,
+            None => go(&mut c, "", "")?,
+        };
+        if !refused(&r) {
             return Ok(r);
         }
-        // Each request answers one fresh question, so a wrong password is only ever counted once.
-        let ask = r.challenge().map(str::to_string);
-        let closing = r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
-        let (auth, head) = match ask {
-            Some(q) if r.status == 401 => (format!("Authorization: {}\r\n", digest(&q, "POST", path, &self.user, &self.pass)), String::new()),
-            _ if r.status == 401 || String::from_utf8_lossy(&r.body).contains("NotAuthorized") => (String::new(), token(&self.user, &self.pass, self.clock_gap)),
-            _ => return Ok(r),
-        };
-        if closing {
-            c = Conn::open(&self.host, self.base.port, self.base.tls, wait)?;
+        if known.is_some() {
+            let mut l = self.login.lock().unwrap();
+            l.ways.remove(&key);
+            l.misses += 1;
         }
-        send(&mut c, &auth, &head)
+        // Answer one fresh question, so a wrong password is only counted once.
+        let ask = r.challenge().map(str::to_string).filter(|_| r.status == 401);
+        if closing(&r) {
+            c = open()?;
+        }
+        let (r, way) = match ask {
+            Some(q) => (go(&mut c, &sign(&q, 1), "")?, Way::Digest(q, 1)),
+            None => (go(&mut c, "", &token())?, Way::Token),
+        };
+        if !refused(&r) {
+            self.login.lock().unwrap().ways.insert(key, way);
+        }
+        Ok(r)
+    }
+
+    fn post(&self, path: &str, body: &str, wait: Duration) -> Res<Reply> {
+        self.send((self.base.port, self.base.tls), ("POST", path), wait, &|auth, head| {
+            let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><s:Envelope{}><s:Header>{head}</s:Header><s:Body>{body}</s:Body></s:Envelope>", declarations());
+            format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: {}\r\n{auth}\r\n{xml}", self.host, xml.len())
+        })
     }
 
     fn call(&self, ns: &str, body: &str) -> Res<El> {
@@ -461,8 +582,8 @@ impl Camera {
     }
 
     /// A device to watch without asking for its settings, such as a recorder from an invite.
-    pub fn direct(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Camera {
-        Camera { host: host.into(), user: user.into(), pass: pass.into(), base: Base { tls, port, path: String::new() }, services: BTreeMap::new(), clock_gap: 0, web: Default::default() }
+    pub fn direct(host: &str, port: u16, tls: bool, user: &str, pass: &str, trust: &Trust) -> Camera {
+        Camera { user: user.into(), pass: pass.into(), services: BTreeMap::new(), ..Self::blank(host, Base { tls, port, path: String::new() }, trust) }
     }
 
     /// Ask a CP PLUS / Dahua device something over its web interface. Plain text comes back.
@@ -485,7 +606,7 @@ impl Camera {
         // Some recorders show their settings on http, but also have an encrypted door. Prefer that one.
         let mut ports = vec![];
         for p in self.web().into_iter().chain([(self.base.port, self.base.tls)].into_iter().filter(|p| p.1)).chain([(443, true), (self.base.port, self.base.tls), (80, false)]) {
-            if !ports.contains(&p) && (p.1 || !private) {
+            if !ports.contains(&p) && (p.1 || !private && self.trust.encrypted(443) != Some(true)) {
                 ports.push(p);
             }
         }
@@ -506,20 +627,7 @@ impl Camera {
     }
 
     fn get_on(&self, path: &str, port: u16, tls: bool, wait: Duration) -> Res<String> {
-        let mut c = Conn::open(&self.host, port, tls, wait)?;
-        let mut buf = vec![];
-        let mut send = |c: &mut Conn, auth: String| -> Res<Reply> {
-            c.write_all(format!("GET {path} HTTP/1.1\r\nHost: {}\r\n{auth}\r\n", self.host).as_bytes())?;
-            c.flush()?;
-            Ok(read_reply(c, &mut buf, wait)?)
-        };
-        let mut r = send(&mut c, String::new())?;
-        if let (401, Some(q)) = (r.status, r.challenge().map(str::to_string)) {
-            if r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close")) {
-                c = Conn::open(&self.host, port, tls, wait)?;
-            }
-            r = send(&mut c, format!("Authorization: {}\r\n", digest(&q, "GET", path, &self.user, &self.pass)))?;
-        }
+        let r = self.send((port, tls), ("GET", path), wait, &|auth, _| format!("GET {path} HTTP/1.1\r\nHost: {}\r\n{auth}\r\n", self.host))?;
         match r.status {
             200 => Ok(String::from_utf8_lossy(&r.body).into()),
             401 => Err(Fail::Login("Wrong user name or password.".into())),

@@ -1,11 +1,16 @@
 //! The app itself: the list of devices, background jobs, and the window around the pages.
 use crate::find::{self, Found};
+use crate::family::{InviteForm, JoinForm, People};
+use crate::home::{still_file, Stills};
 use crate::live::Live;
 use crate::net::Fail;
-use crate::onvif::{Camera, Channel, Info, Res};
+use crate::old::Old;
+use crate::onvif::{Camera, Channel, Info, Res, Stream};
 use crate::settings::Setup;
 use crate::store::{log, protect, unprotect, Data, Saved};
 use crate::theme::*;
+use crate::video::Source;
+use camcore::trust::Trust;
 use eframe::egui::{self, Align, Color32, Context, Key, Layout, RichText, Ui};
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -16,9 +21,17 @@ type Act = Box<dyn FnOnce(&mut App) + Send>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Page {
-    Devices,
+    Home,
     Live,
-    Settings,
+    Recordings,
+    Family,
+    Devices,
+    /// The settings of one camera.
+    Setup,
+    /// The settings of the app.
+    About,
+    Help,
+    Credits,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -29,6 +42,8 @@ pub enum Status {
     SigningIn,
     Ready,
     Refused,
+    /// It does not look like the device from the first sign-in. It got no password.
+    Changed,
     Trouble(String),
 }
 
@@ -49,10 +64,22 @@ impl Dev {
         [&self.s.name, &self.s.model, &self.s.ip].into_iter().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("Device")
     }
     pub fn recorder(&self) -> bool {
-        find::is_recorder(&self.s.model) || self.channels.len() > 1
+        self.s.guest || find::is_recorder(&self.s.model) || self.channels.len() > 1
+    }
+    /// Its place on the recorder, from 1.
+    pub fn number(&self, i: usize) -> u32 {
+        self.s.seats.get(i).map(|s| s.number).unwrap_or(i as u32 + 1)
+    }
+    pub fn channel_name(&self, i: usize) -> String {
+        self.s.titles.get(i).filter(|t| !t.trim().is_empty()).cloned().unwrap_or_else(|| format!("Camera {}", self.number(i)))
     }
     pub fn channel_title(&self, i: usize) -> String {
-        if self.channels.len() < 2 { self.title().into() } else { format!("{} - channel {}", self.title(), i + 1) }
+        if self.channels.len() < 2 { self.title().into() } else { self.channel_name(i) }
+    }
+    /// What to play: live, or old video from a moment on.
+    pub fn source(&self, ch: usize, big: bool, from: Option<String>) -> Option<Source> {
+        let s = &self.channels.get(ch)?.streams;
+        Some(Source { cam: self.cam.clone()?, profile: if big { s.first() } else { s.last() }?.profile.clone(), old: from.map(|t| (self.number(ch), t)) })
     }
     /// A name for saved choices that survives an address change.
     pub fn key(&self) -> &str {
@@ -65,6 +92,8 @@ pub enum Dialog {
     AddIp { ip: String, error: String },
     Rename { id: u64, name: String },
     Confirm { title: String, text: String, yes: String, act: Option<Act> },
+    Invite(InviteForm),
+    Join(JoinForm),
 }
 
 pub struct App {
@@ -76,8 +105,8 @@ pub struct App {
     next_id: u64,
     pub page: Page,
     pub searching: bool,
-    searched: bool,
-    wifi: String,
+    pub searched: bool,
+    pub wifi: String,
     adapters: Vec<(Ipv4Addr, Ipv4Addr)>,
     checked: Instant,
     notes: Vec<(String, bool, Instant)>,
@@ -85,7 +114,14 @@ pub struct App {
     fresh_dialog: bool,
     pub live: Live,
     pub setup: Setup,
+    pub old: Old,
+    pub family: People,
+    pub stills: Stills,
+    pub still_busy: bool,
     pub full: bool,
+    /// For the short fade between pages.
+    shown: (Page, Instant),
+    looked: Instant,
     #[cfg(feature = "selftest")]
     pub test: crate::selftest::Test,
 }
@@ -96,11 +132,14 @@ impl App {
         let (tx, rx) = channel();
         let data = Data::load();
         let mut a = App {
-            ctx: ctx.clone(), tx, rx, devs: vec![], next_id: 1, page: Page::Devices, searching: false, searched: false, wifi: String::new(),
+            ctx: ctx.clone(), tx, rx, devs: vec![], next_id: 1, page: Page::Home, searching: false, searched: false, wifi: String::new(),
             adapters: vec![], checked: Instant::now(), notes: vec![], dialog: None, fresh_dialog: false, live: Live::default(), setup: Setup::default(), full: false, data,
+            old: Old::default(), family: People::default(), stills: Stills::default(), still_busy: false, shown: (Page::Home, Instant::now()), looked: Instant::now(),
             #[cfg(feature = "selftest")]
             test: Default::default(),
         };
+        set_look(ctx, a.data.look);
+        follow(ctx);
         for s in a.data.devices.clone() {
             a.add(s);
         }
@@ -137,7 +176,7 @@ impl App {
         self.devs.iter_mut().find(|d| d.id == id)
     }
 
-    fn add(&mut self, s: Saved) -> u64 {
+    pub fn add(&mut self, s: Saved) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.devs.push(Dev { id, s, status: Status::Offline, cam: None, info: Info::default(), channels: vec![], near: false });
@@ -145,6 +184,11 @@ impl App {
     }
 
     pub fn save(&mut self) {
+        for d in &mut self.devs {
+            if let Some(c) = &d.cam {
+                d.s.trust = c.trust.text();
+            }
+        }
         self.data.devices = self.devs.iter().map(|d| d.s.clone()).collect();
         self.data.save();
     }
@@ -159,7 +203,8 @@ impl App {
         let known: Vec<_> = self.devs.iter().map(|d| (d.id, d.s.ip.clone(), d.s.mac.clone())).collect();
         self.bg(move || {
             let adapters = find::adapters();
-            let found = find::search(deep);
+            // The test build stays away from real cameras: it signs in with made-up passwords.
+            let found = if cfg!(feature = "selftest") { vec![] } else { find::search(deep) };
             let quiet = known.into_iter().filter(|k| !found.iter().any(|f| f.ip == k.1)).collect();
             (found, find::answering(quiet), if cfg!(feature = "selftest") { "Home Wi-Fi".into() } else { find::wifi() }, adapters)
         }, |a, (found, up, wifi, adapters)| a.found(found, up, wifi, adapters));
@@ -218,23 +263,36 @@ impl App {
             return;
         }
         d.status = Status::SigningIn;
-        let (ip, xaddr, mac) = (d.s.ip.clone(), d.s.xaddr.clone(), d.s.mac.clone());
+        let s = d.s.clone();
         let (u, p) = (user.clone(), pass.clone());
         self.bg(move || -> Res<_> {
-            let cam = Camera::connect(&ip, &xaddr, &u, &p)?;
-            let info = cam.info()?;
-            let ch = cam.channels()?;
-            Ok((cam, info, ch, if mac.is_empty() { find::mac_of(&ip) } else { mac }))
+            let trust = Trust::from_text(&s.trust);
+            if s.guest {
+                let first = s.seats.first().ok_or_else(|| Fail::Other("This invite is not complete.".into()))?;
+                let cam = camcore::family::join(&s.ip, (s.port, s.tls), &u, &p, &first.small, &trust)?;
+                let stream = |profile: &str, w, h| Stream { profile: profile.into(), w, h, ..Default::default() };
+                let ch = s.seats.iter().map(|c| Channel { streams: vec![stream(&c.main, c.w, c.h), stream(&c.small, 704, 576)], ..Default::default() }).collect();
+                return Ok((cam, Info { model: s.model, ..Default::default() }, ch, s.mac, s.titles));
+            }
+            let cam = Camera::connect(&s.ip, &s.xaddr, &u, &p, &trust)?;
+            let (info, ch) = std::thread::scope(|t| {
+                let info = t.spawn(|| cam.info());
+                let ch = cam.channels();
+                (info.join().unwrap_or_else(|_| Err(Fail::Other("Something went wrong in the app.".into()))), ch)
+            });
+            let (info, ch) = (info?, ch?);
+            let titles = if ch.len() > 1 { camcore::recordings::names(&cam).unwrap_or(s.titles) } else { vec![] };
+            Ok((cam, info, ch, if s.mac.is_empty() { find::mac_of(&s.ip) } else { s.mac }, titles))
         }, move |a, r| {
             let Some(d) = a.dev_mut(id) else { return };
             match r {
-                Ok((cam, info, ch, mac)) => {
+                Ok((cam, info, ch, mac, titles)) => {
                     log(&format!("signed in: {} {} firmware {} channels {}", d.s.ip, info.model, info.firmware,
                                  ch.iter().map(|c| c.streams.iter().map(|s| format!("{}x{}", s.w, s.h)).collect::<Vec<_>>().join("/")).collect::<Vec<_>>().join(", ")));
                     (d.status, d.cam, d.channels) = (Status::Ready, Some(Arc::new(cam)), ch);
                     if d.s.model.is_empty() { d.s.model = info.model.clone(); }
                     if d.s.brand.is_empty() { d.s.brand = info.maker.clone(); }
-                    (d.info, d.s.mac, d.s.user) = (info, mac, user.clone());
+                    (d.info, d.s.mac, d.s.user, d.s.titles) = (info, mac, user.clone(), titles);
                     d.s.secret = if remember { protect(&pass) } else { String::new() };
                     if others {
                         let rest: Vec<u64> = a.devs.iter().filter(|x| x.status == Status::Found).map(|x| x.id).collect();
@@ -245,12 +303,14 @@ impl App {
                     log(&format!("sign in {}: {e}", d.s.ip));
                     d.cam = None;
                     let t = format!("{}: {e}", d.title());
-                    if let Fail::Login(_) = e {
-                        d.status = Status::Refused;
-                        d.s.secret.clear(); // do not try a refused password again at the next start
-                    } else {
-                        d.status = Status::Trouble(e.to_string());
-                    }
+                    d.status = match e {
+                        Fail::Login(_) => {
+                            d.s.secret.clear(); // do not try a refused password again at the next start
+                            Status::Refused
+                        }
+                        Fail::Changed(_) => Status::Changed,
+                        e => Status::Trouble(e.to_string()),
+                    };
                     a.note(t, true);
                 }
             }
@@ -258,15 +318,57 @@ impl App {
         });
     }
 
-    pub fn refused(&mut self, id: u64) {
+    /// Video found out that the login does not work any more, or that this is another device.
+    pub fn refused(&mut self, id: u64, why: &str) {
         let Some(d) = self.dev_mut(id) else { return };
         if d.status == Status::Ready {
-            (d.status, d.cam) = (Status::Refused, None);
-            d.s.secret.clear();
-            let t = format!("{} refused the login. Sign in again.", d.title());
+            d.cam = None;
+            let t = if why == "changed" {
+                d.status = Status::Changed;
+                format!("{} does not look like the same device any more.", d.title())
+            } else {
+                d.status = Status::Refused;
+                d.s.secret.clear();
+                format!("{} refused the login. Sign in again.", d.title())
+            };
             self.note(t, true);
             self.save();
         }
+    }
+
+    /// Help with a device that refused the password or looks different.
+    pub fn open_trouble(&mut self, id: u64) {
+        let Some(d) = self.dev(id) else { return };
+        if d.status != Status::Changed {
+            return self.open_sign_in(id);
+        }
+        let title = format!("Is this still {}?", d.title());
+        self.ask(&title, "Its digital ID is not the one from your first sign-in, so the app has not sent your password. This is normal after an update, a reset or a replacement. If none of that happened, press Cancel and check your network.", "Yes, it is mine", move |a| {
+            let Some(d) = a.dev_mut(id) else { return };
+            d.s.trust.clear();
+            d.status = Status::Found;
+            let (user, pass) = (d.s.user.clone(), unprotect(&d.s.secret));
+            if pass.is_empty() { a.open_sign_in(id) } else { a.sign_in(id, user, pass, true, false) }
+        });
+    }
+
+    fn forget(&mut self, d: &Dev) {
+        let n = d.channels.len().max(d.s.titles.len()).max(1);
+        (0..n).for_each(|i| { let _ = std::fs::remove_file(still_file(d, i)); });
+        self.data.people.retain(|p| p.device != d.key());
+        self.live.drop_device(d.id);
+        self.devs.retain(|x| x.id != d.id);
+    }
+
+    pub fn sign_out(&mut self) {
+        self.devs.clone().iter().for_each(|d| self.forget(d));
+        self.live.pause();
+        (self.old, self.family, self.stills) = Default::default();
+        (self.data.people, self.data.me) = Default::default();
+        self.data.shown.clear();
+        self.save();
+        self.page = Page::Home;
+        self.search(false);
     }
 
     pub fn ask(&mut self, title: &str, text: impl Into<String>, yes: &str, act: impl FnOnce(&mut App) + Send + 'static) {
@@ -329,7 +431,7 @@ impl App {
                         e.request_focus();
                     }
                     if !error.is_empty() {
-                        ui.colored_label(BAD, error.as_str());
+                        ui.colored_label(bad(), error.as_str());
                     }
                     ui.add_space(8.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -364,6 +466,8 @@ impl App {
                         keep &= !ui.button("Cancel").clicked();
                     });
                 }
+                Dialog::Invite(f) => keep = self.invite_ui(ui, f, first, enter),
+                Dialog::Join(f) => keep = self.join_ui(ui, f, first, enter),
                 Dialog::Confirm { title, text, yes, act: todo } => {
                     ui.label(RichText::new(title.as_str()).size(18.0).strong());
                     ui.add_space(6.0);
@@ -415,23 +519,25 @@ impl App {
     }
 
     fn nav(&mut self, ui: &mut Ui) {
-        ui.add_space(16.0);
+        ui.add_space(18.0);
         ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            ui.label(RichText::new("CCTV Manager").size(16.0).strong().color(Color32::WHITE));
+            ui.add_space(20.0);
+            ui.label(RichText::new("CCTV Manager").size(17.0).strong());
         });
         ui.add_space(14.0);
-        for (p, t) in [(Page::Devices, "Devices"), (Page::Live, "Live view"), (Page::Settings, "Camera settings")] {
-            let on = self.page == p;
-            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
+        for (p, icon, t) in [(Page::Home, "🏠", "Home"), (Page::Live, "📹", "Live view"), (Page::Recordings, "🕓", "Recordings"), (Page::Family, "👥", "Family"), (Page::Devices, "📷", "Cameras"), (Page::About, "⚙", "Settings")] {
+            let now = match self.page { Page::Setup => Page::Devices, Page::Help | Page::Credits => Page::About, p => p };
+            let on = now == p;
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, t));
-            if on || resp.hovered() || resp.has_focus() {
-                ui.painter().rect_filled(r, 0, if on { Color32::from_rgb(36, 40, 45) } else { Color32::from_rgb(25, 28, 32) });
-            }
-            if on {
-                ui.painter().rect_filled(egui::Rect::from_min_size(r.min, egui::vec2(3.0, r.height())), 0, ACCENT);
-            }
-            ui.painter().text(r.left_center() + egui::vec2(18.0, 0.0), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(15.0), if on { Color32::WHITE } else { SOFT });
+            let pill = r.shrink2(egui::vec2(10.0, 2.0));
+            let lit = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.18);
+            let near = ui.ctx().animate_bool_with_time(resp.id.with("near"), !on && (resp.hovered() || resp.has_focus()), 0.12);
+            ui.painter().rect_filled(pill, 14, raised().gamma_multiply(near));
+            ui.painter().rect_filled(pill, 14, AMBER.gamma_multiply(lit));
+            let c = if lit > 0.5 { ON_AMBER } else { soft() };
+            ui.painter().text(pill.left_center() + egui::vec2(24.0, 0.0), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(18.0), c);
+            ui.painter().text(pill.left_center() + egui::vec2(46.0, 0.0), egui::Align2::LEFT_CENTER, t, egui::FontId::proportional(15.0), c);
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 self.page = p;
             }
@@ -441,7 +547,7 @@ impl App {
             for r in self.live.recording() {
                 ui.horizontal(|ui| {
                     ui.add_space(14.0);
-                    ui.colored_label(BAD, format!("Recording {r}"));
+                    ui.colored_label(bad(), format!("Recording {r}"));
                 });
             }
             ui.horizontal(|ui| {
@@ -453,7 +559,7 @@ impl App {
 
     fn devices(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Devices").size(23.0).strong());
+            title(ui, "Cameras");
             if self.searching {
                 ui.spinner();
                 ui.label(muted("Searching..."));
@@ -468,16 +574,13 @@ impl App {
                 if ui.button("Add by IP").clicked() {
                     self.open(Dialog::AddIp { ip: String::new(), error: String::new() });
                 }
+                if ui.button("I have an invite").clicked() {
+                    self.open_join();
+                }
             });
         });
         ui.add_space(10.0);
-        let lost: Vec<&Dev> = self.devs.iter().filter(|d| d.status == Status::Offline).collect();
-        if self.searched && !lost.is_empty() && lost.iter().all(|d| !d.near) && lost.len() == self.devs.len() {
-            let home = lost.iter().map(|d| d.s.network.as_str()).find(|n| !n.is_empty() && *n != self.wifi);
-            let t = match home {
-                Some(n) => format!("You are away from your cameras. They were last found on the Wi-Fi \"{n}\". Connect to it, or turn on your home VPN to watch from here."),
-                None => "You are away from your cameras. Connect to their network, or turn on your home VPN to watch from here.".into(),
-            };
+        if let Some(t) = self.away() {
             banner(ui, &t);
         }
         if self.devs.is_empty() {
@@ -501,12 +604,13 @@ impl App {
 
     fn device_row(&mut self, ui: &mut Ui, d: &Dev) {
         let (color, text) = match &d.status {
-            Status::Offline => (DIM, if d.near { "Not answering".to_string() } else { "Out of reach".into() }),
-            Status::Found => (WARN, "Found - sign in to use it".into()),
-            Status::SigningIn => (ACCENT, "Signing in...".into()),
-            Status::Ready => (GOOD, if d.near { "Ready".into() } else { "Ready - connected from away".into() }),
-            Status::Refused => (BAD, "Wrong user name or password".into()),
-            Status::Trouble(t) => (BAD, t.clone()),
+            Status::Offline => (dim(), if d.near { "Not answering".to_string() } else { "Out of reach".into() }),
+            Status::Found => (warn(), "Found - sign in to use it".into()),
+            Status::SigningIn => (accent(), "Signing in...".into()),
+            Status::Ready => (good(), if d.near { "Ready".into() } else { "Ready - connected from away".into() }),
+            Status::Refused => (bad(), "Wrong user name or password".into()),
+            Status::Changed => (bad(), "This does not look like the same device any more".into()),
+            Status::Trouble(t) => (bad(), t.clone()),
         };
         let id = d.id;
         ui.horizontal(|ui| {
@@ -517,8 +621,8 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - 300.0).max(200.0));
                 ui.label(RichText::new(d.title()).size(16.0).strong());
-                let kind = if d.recorder() { "Recorder" } else { "Camera" };
-                let parts = [kind, if d.s.name.is_empty() { "" } else { &d.s.model }, &d.s.ip, &d.s.mac];
+                let kind = if d.s.guest { "Shared with you" } else if d.recorder() { "Recorder" } else { "Camera" };
+                let parts = [kind, if d.s.name.is_empty() || d.s.guest { "" } else { &d.s.model }, &d.s.ip, &d.s.mac];
                 ui.add(egui::Label::new(muted(parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("   "))).truncate());
                 ui.add(egui::Label::new(RichText::new(text).color(color).size(13.0)).wrap());
             });
@@ -547,20 +651,26 @@ impl App {
                     }
                     if ui.button("Remove from this list").clicked() {
                         self.ask("Remove this device?", format!("{} will be removed from this app, with its saved login. The camera itself is not changed.", d.title()), "Remove", move |a| {
-                            a.devs.retain(|x| x.id != id);
+                            if let Some(d) = a.dev(id).cloned() {
+                                a.forget(&d);
+                            }
                             a.save();
                         });
                         ui.close_menu();
                     }
                 });
                 if d.status == Status::Ready {
-                    if ui.button("Settings").clicked() {
+                    if !d.s.guest && ui.button("Settings").clicked() {
                         self.setup.choose(id, 0);
-                        self.page = Page::Settings;
+                        self.page = Page::Setup;
                     }
                     if ui.add(primary("Watch")).clicked() {
                         self.live.watch(d);
                         self.page = Page::Live;
+                    }
+                } else if d.status == Status::Changed {
+                    if ui.add(primary("Look into it")).clicked() {
+                        self.open_trouble(id);
                     }
                 } else if !matches!(d.status, Status::SigningIn | Status::Offline) && ui.add(primary("Sign in")).clicked() {
                     self.open_sign_in(id);
@@ -584,7 +694,7 @@ impl App {
 }
 
 pub fn open_outside(what: &str) {
-    let _ = std::process::Command::new("explorer.exe").arg(what).spawn();
+    let _ = std::process::Command::new(find::windows("explorer.exe")).arg(what).spawn();
 }
 
 impl eframe::App for App {
@@ -592,7 +702,15 @@ impl eframe::App for App {
         while let Ok(f) = self.rx.try_recv() {
             f(self);
         }
+        follow(ctx);
         self.watch_network();
+        // Video may have shown a new side of a device. Write that down now, not only at the end.
+        if self.looked.elapsed() > Duration::from_secs(3) {
+            self.looked = Instant::now();
+            if self.devs.iter().any(|d| d.cam.as_ref().is_some_and(|c| c.trust.text() != d.s.trust)) {
+                self.save();
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::F11)) && self.page == Page::Live {
             self.set_full(!self.full);
         }
@@ -600,19 +718,38 @@ impl eframe::App for App {
             self.set_full(false);
         }
         if !self.full {
-            egui::SidePanel::left("nav").exact_width(190.0).resizable(false).frame(egui::Frame::new().fill(NAV)).show(ctx, |ui| self.nav(ui));
+            egui::SidePanel::left("nav").exact_width(200.0).resizable(false).frame(egui::Frame::new().fill(nav())).show_separator_line(false).show(ctx, |ui| self.nav(ui));
         }
-        let pad = if self.full { 0 } else { 18 };
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK).inner_margin(egui::Margin::same(pad))).show(ctx, |ui| match self.page {
-            Page::Devices => self.devices(ui),
-            Page::Live => self.live_page(ui),
-            Page::Settings => self.settings_page(ui),
+        if self.page != self.shown.0 {
+            self.shown = (self.page, Instant::now());
+        }
+        let age = self.shown.1.elapsed().as_secs_f32() / 0.2;
+        let pad = if self.full { 0 } else { 20 };
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(back()).inner_margin(egui::Margin::same(pad))).show(ctx, |ui| {
+            if age < 1.0 {
+                ui.set_opacity(age * (2.0 - age));
+                ctx.request_repaint();
+            }
+            match self.page {
+                Page::Home => self.home_page(ui),
+                Page::Live => self.live_page(ui),
+                Page::Recordings => self.old_page(ui),
+                Page::Family => self.family_page(ui),
+                Page::Devices => self.devices(ui),
+                Page::Setup => self.settings_page(ui),
+                Page::About => self.about_page(ui),
+                Page::Help => self.help_page(ui),
+                Page::Credits => self.credits_page(ui),
+            }
         });
-        if self.page != Page::Live {
+        if self.page != Page::Live && self.shown.0 != Page::Live {
             self.live.pause();
         }
-        if self.page != Page::Settings {
+        if self.page != Page::Setup {
             self.setup.pause();
+        }
+        if self.page != Page::Recordings {
+            self.old.leave();
         }
         self.dialogs();
         self.notes();

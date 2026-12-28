@@ -78,7 +78,9 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
     val ready = shown.count { Model.up[it.first.id] == true }
     val checking = Model.devices.any { Model.up[it.id] == null }
     val away = Model.devices.isNotEmpty() && Model.devices.all { Model.up[it.id] == false }
-    val refused = Model.devices.firstOrNull { Model.refused[it.id] == true }
+    val refused = Model.devices.firstOrNull { Model.refused[it.id] != null }
+    var signIn by remember { mutableStateOf<Device?>(null) }
+    signIn?.let { d -> SignIn(d.ip, d.xaddr, d.model, emptyList(), d) { signIn = null } }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { now = System.currentTimeMillis(); delay(30_000) } }
 
@@ -93,14 +95,15 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
                         Box(Modifier.size(12.dp).clip(CircleShape).background(if (refused != null) Bad else if (ready > 0) Good else Soft))
                         Text(
                             when {
-                                refused != null -> "${refused.name} needs its password again"
+                                refused != null -> if (Model.refused[refused.id] == "changed") "${refused.name} looks like another device" else "${refused.name} needs its password again"
                                 away -> "Your cameras are out of reach"
                                 checking && ready == 0 -> "Looking for your cameras"
                                 ready == shown.size -> if (ready == 1) "Your camera is ready" else "All $ready cameras are ready"
                                 else -> "$ready of ${shown.size} cameras are ready"
                             }, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.titleMedium)
                     }
-                    Big("Watch live", Modifier.fillMaxWidth(), onClick = onLive)
+                    if (refused != null) Big(if (Model.refused[refused.id] == "changed") "Look into it" else "Sign in", Modifier.fillMaxWidth()) { signIn = refused }
+                    if (refused == null || ready > 0) Big("Watch live", Modifier.fillMaxWidth(), quiet = refused != null, onClick = onLive)
                 }
                 if (away) Trouble(onHelp = onHelp)
                 val wide = LocalConfiguration.current.screenWidthDp >= 600
@@ -115,9 +118,8 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
                 Group {
                     if (Model.devices.any { it.recorder }) RowLine("Old recordings", "Pick a day and watch it", Icons.Rounded.History, Accent, onRecordings)
                     Model.devices.firstOrNull { it.recorder && !it.guest }?.let { d ->
-                        var last by remember(d.id) { mutableStateOf<String?>(null) }
-                        LaunchedEffect(d.id, Model.up[d.id]) { if (Model.up[d.id] == true) last = lastVisitor(d) }
-                        RowLine("Family", last ?: "Share the cameras, see who watched", Icons.Rounded.Group, Accent, onFamily)
+                        LaunchedEffect(d.id, Model.up[d.id]) { if (Model.up[d.id] == true) runCatching { People.refresh(d) } }
+                        RowLine("Family", People.lastVisitor(d) ?: "Share the cameras, see who watched", Icons.Rounded.Group, Accent, onFamily)
                     }
                 }
             }

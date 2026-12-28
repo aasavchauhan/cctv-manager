@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 a = argparse.ArgumentParser()
 a.add_argument('cert'); a.add_argument('key'); a.add_argument('video')
 a.add_argument('--plain', action='store_true'); a.add_argument('--http', type=int, default=8443); a.add_argument('--rtsp', type=int, default=8554)
-a.add_argument('--host', default='127.0.0.1'); a.add_argument('--model', default='CP-UNC-TA21L3B-LQ'); a.add_argument('--channels', type=int, default=1); a.add_argument('--more', nargs='*', default=[], help='videos for channel 2, 3 and so on, in the same format as the first'); a.add_argument('--people', action='store_true', help='start with some family accounts')
+a.add_argument('--host', default='127.0.0.1'); a.add_argument('--model', default='CP-UNC-TA21L3B-LQ'); a.add_argument('--channels', type=int, default=1); a.add_argument('--more', nargs='*', default=[], help='videos for channel 2, 3 and so on, in the same format as the first'); a.add_argument('--open-settings', type=int, help='answer settings questions only on this port, without encryption, and never on the encrypted one'); a.add_argument('--strict', action='store_true', help='like older recorders: every login question may be answered only once, and the history cannot be filtered'); a.add_argument('--other-cert', nargs=2); a.add_argument('--people', action='store_true', help='start with some family accounts')
 A = a.parse_args()
 USER, PASS, REALM = 'admin', 'p@ss w/rd#1', 'Login to 0123456789ABCDEF'
 lock = threading.Lock()
@@ -21,7 +21,7 @@ def say(kind, **k):
         print(json.dumps({'event': kind, **k}), flush=True)
 
 
-ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(A.cert, A.key)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*(A.other_cert or (A.cert, A.key)))
 md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
 
 # name: (password, group, memo)
@@ -33,6 +33,13 @@ if A.people:
     LOGINS += [(day(1) + '19:42:00', 'cm_mom4'), (day(0) + '00:05:00', 'cm_mom4'), (day(3) + '13:20:00', 'cm_ravi2')]
 
 
+seen, used = set(), set()
+
+
+def why(header):
+    return 'stale' if re.search(r'nonce="([^"]+)"', header).group(1) in used else 'refused'
+
+
 def good(header, method, nonces):
     f = dict((k, x or y) for k, x, y in re.findall(r'(\w+)=(?:"([^"]*)"|([^\s,]+))', header))
     who = f.get('username')
@@ -40,7 +47,9 @@ def good(header, method, nonces):
         return False
     a1, a2 = md5(f'{who}:{REALM}:{PEOPLE[who][0]}'), md5(f'{method}:{f.get("uri")}')
     want = md5(f'{a1}:{f["nonce"]}:{f["nc"]}:{f["cnonce"]}:auth:{a2}') if 'qop' in f else md5(f'{a1}:{f["nonce"]}:{a2}')
-    if want != f.get('response'): return False
+    if want != f.get('response') or 'qop' in f and (f['nonce'], f['nc'], f['cnonce']) in seen: return False
+    seen.add((f['nonce'], f.get('nc'), f.get('cnonce')))
+    if A.strict and method in ('GET', 'POST'): nonces.discard(f['nonce']); used.add(f['nonce'])
     LOGINS.append((time.strftime('%Y-%m-%d %H:%M:%S'), who))
     return who
 
@@ -54,6 +63,7 @@ for c in range(A.channels):
     st['enc'][f'V{c}_0'] = dict(codec='H265', w='1920', h='1080', fps='20', rate='2048', gov='40', profile='Main', q='4')
     st['enc'][f'V{c}_1'] = dict(codec='H264', w='704', h='576', fps='15', rate='512', gov='30', profile='Main', q='4')
 nonces = set()
+CONFIG = {f'Encode[{c}].{f}[{i}].AudioEnable': 'true' for c in range(A.channels) for f, n in (('MainFormat', 3), ('ExtraFormat', 1)) for i in range(n)} | {f'AudioInputVolume[{c}]': '50' for c in range(A.channels)}
 opened = {'device': {'GetSystemDateAndTime', 'GetServices'}}
 
 
@@ -188,10 +198,10 @@ class H(BaseHTTPRequestHandler):
             d = t.encode(); self.send_response(code); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Length', str(len(d)))
             for k, v in extra: self.send_header(k, v)
             self.end_headers(); self.wfile.write(d)
-        if A.channels == 1: return plain(404)
+        if A.channels == 1 and 'configManager' not in self.path: return plain(404)
         who = h and good(h, 'GET', nonces)
         if not who:
-            if h: say('refused', where='recordings')
+            if h: say(why(h), where='recordings')
             n = os.urandom(16).hex(); nonces.add(n)
             return plain(401, '', [('WWW-Authenticate', f'Digest realm="{REALM}", qop="auth", nonce="{n}", opaque="abc"')])
         act = re.search(r'action=([\w.]+)', self.path).group(1)
@@ -207,9 +217,18 @@ class H(BaseHTTPRequestHandler):
         if act == 'deleteUser': say('delete_user', name=q['name']); PEOPLE.pop(q['name']); return plain(200, 'OK\r\n')
         if act == 'startFind':
             H.logs = [dict(RecNo=i, Time=t, Type='LogIn', User=u) for i, (t, u) in enumerate(sorted(LOGINS)) if q['condition.StartTime'] <= t <= q['condition.EndTime']]
+            if q.get('condition.Type') == 'Account' and A.strict: return plain(400, 'Error\r\nBad Request!\r\n')
+            if not H.logs: return plain(200, 'token=0\r\ncount=0\r\n')
+            if 'condition.Type' not in q: H.logs += [dict(RecNo=i, Time=day(0) + '00:00:02', Type='SaveConfig', User=USER) for i in range(20000, 20450)]
             H.logs += [dict(RecNo=99999, Time=day(0) + '00:00:01', Type='LogOut', User=USER)]
             return plain(200, f'token=46878\r\ncount={len(H.logs)}\r\n')
         if act == 'doFind': part, H.logs = H.logs[:100], H.logs[100:]; return plain(200, f'found={len(part)}\r\n' + rows('items', part))
+        if act == 'setConfig':
+            for k, v in q.items():
+                if k in CONFIG: CONFIG[k] = v; say('set', key=k, value=v)
+                elif k != 'action': return plain(400, 'Error\r\nBad Request!\r\n')
+            return plain(200, 'OK\r\n')
+        if act == 'getConfig' and q['name'] != 'ChannelTitle': return plain(200, ''.join(f'table.{k}={v}\r\n' for k, v in CONFIG.items() if k.startswith(q['name'])))
         if act == 'getConfig': return plain(200, ''.join(f'table.ChannelTitle[{i}].Name={n}\r\n' for i, n in enumerate(['Gate', 'Shop', 'Back yard', 'Stairs'][:A.channels])))
         if act == 'factory.create': return plain(200, 'result=12345\r\n')
         if act == 'findFile':
@@ -226,10 +245,9 @@ class H(BaseHTTPRequestHandler):
         if op not in opened['device']:
             h = self.headers.get('Authorization')
             if not h or not good(h, 'POST', nonces):
-                if h: say('refused', where='settings')
+                if h: say(why(h), where='settings')
                 n = os.urandom(16).hex(); nonces.add(n)
                 return self.reply(401, '', [('WWW-Authenticate', f'Digest realm="{REALM}", qop="auth", algorithm="MD5", nonce="{n}", opaque="", stale="false"')])
-            nonces.discard(re.search(r'nonce="([^"]+)"', h).group(1))
         try:
             r = answer(op, b)
         except Refuse as e:
@@ -369,6 +387,7 @@ def serve_rtsp():
 threading.Thread(target=serve_rtsp, daemon=True).start()
 class Server(ThreadingHTTPServer):
     allow_reuse_address = False
+    request_queue_size = 64  # with the usual 5, Windows lets the sixth caller wait for two seconds
     def server_bind(self): alone(self.socket); super().server_bind()
 
 
@@ -377,5 +396,8 @@ srv.daemon_threads = True
 class Quiet(ThreadingHTTPServer): pass
 srv.handle_error = lambda *_: None
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
+if A.open_settings:
+    second = Server((A.host, A.open_settings), H); second.daemon_threads = True; second.handle_error = lambda *_: None
+    threading.Thread(target=second.serve_forever, daemon=True).start()
 say('ready')
 srv.serve_forever()

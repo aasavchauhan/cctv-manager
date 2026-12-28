@@ -20,17 +20,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.File
 import java.security.KeyStore
-import java.security.SecureRandom
 import java.time.LocalDateTime
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
-import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
-import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -74,39 +70,23 @@ data class Found(val ip: String, val brand: String, val model: String, val xaddr
 /** Someone this phone has invited. The login is kept, so that the invite can be sent again. */
 data class Person(val device: String, val user: String, val name: String, val pass: String)
 
-/** What an invite holds. It is a link, so it needs no server. */
-data class Invite(val name: String, val ip: String, val port: Int, val tls: Boolean, val rtsp: Int, val user: String,
-    /** The password, locked with the code that the owner tells the person. */
-    val sealed: String, val channels: List<String>, val sizes: List<Pair<Int, Int>>, val to: String, val numbers: List<Int>) {
-    val link get() = PAGE + Base64.encodeToString(JSONObject().put("v", 1).put("n", name).put("h", ip).put("p", port).put("t", tls).put("r", rtsp).put("u", user).put("w", sealed).put("m", to).put("k", JSONArray(numbers))
-        .put("c", JSONArray(channels)).put("s", JSONArray(sizes.map { JSONArray(listOf(it.first, it.second)) })).toString().toByteArray(), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-
-    /** Gives the password, or nothing when the code is wrong. */
-    fun open(code: String): String? = runCatching {
-        val b = Base64.decode(sealed, Base64.URL_SAFE)
-        String(Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.DECRYPT_MODE, key(code, b.copyOf(16)), GCMParameterSpec(128, b, 16, 12)) }.doFinal(b, 28, b.size - 28))
-    }.getOrNull()
+/** An invite link that somebody opened. The camera code reads and writes these, so that the phone and Windows agree. */
+class Invite(val link: String, private val data: JSONObject) {
+    val name: String get() = data.getString("name")
+    val ip: String get() = data.getString("ip")
+    val port get() = data.getInt("port")
+    val tls get() = data.getBoolean("tls")
+    val user: String get() = data.getString("user")
+    val to: String get() = data.getString("to")
+    val trust: String get() = data.getString("trust")
+    /** How long the code is. Those of the first version had only 6 digits. */
+    val length get() = data.getInt("digits")
+    val cameras = data.getJSONArray("cameras").objects().map { c ->
+        Channel("", "", c.getString("name"), listOf(Quality(c.getString("main"), "", c.getInt("w"), c.getInt("h")), Quality(c.getString("small"), "", 704, 576)), c.getInt("number"))
+    }
 
     companion object {
-        /** Slow on purpose, so that trying all codes takes long. */
-        private fun key(code: String, salt: ByteArray) =
-            SecretKeySpec(SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(PBEKeySpec(code.toCharArray(), salt, 300_000, 256)).encoded, "AES")
-
-        fun seal(pass: String, code: String): String {
-            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-            val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key(code, salt)) }
-            return Base64.encodeToString(salt + c.iv + c.doFinal(pass.toByteArray()), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-        }
-
-        /** The part after # never leaves the phone that opens the link, so the web page does not see it. */
-        const val PAGE = "https://jason-bourne-gg.github.io/cctv-manager/join/#"
-
-        fun read(text: String): Invite? = runCatching {
-            val o = JSONObject(String(Base64.decode(Regex("(?:#|d=)([A-Za-z0-9_-]{20,})").find(text)!!.groupValues[1], Base64.URL_SAFE)))
-            val names = o.getJSONArray("c").strings().also { check(it.isNotEmpty()) }
-            val s = o.getJSONArray("s")
-            Invite(o.getString("n"), o.getString("h"), o.getInt("p"), o.getBoolean("t"), o.getInt("r"), o.getString("u"), o.getString("w"), names, names.indices.map { i -> s.getJSONArray(i).let { it.getInt(0) to it.getInt(1) } }, o.optString("m"), o.getJSONArray("k").let { k -> names.indices.map(k::getInt) })
-        }.getOrNull()
+        fun read(text: String): Invite? = runCatching { Invite(text, Core.now("read_link", "link" to text) as JSONObject) }.getOrNull()
     }
 }
 
@@ -120,8 +100,11 @@ object Model {
     val up = mutableStateMapOf<String, Boolean>()
     /** On the same network as the phone. Settings are only open then. */
     val near = mutableStateMapOf<String, Boolean>()
-    /** The device refused the saved login. It is not tried again until the user types a new one, because devices lock after a few tries. */
-    val refused = mutableStateMapOf<String, Boolean>()
+    /** Devices that are left alone until the user has looked. "login": it refused the password, and devices lock after a few tries.
+     *  "changed": it does not look like the same device any more, so it must not get the password. */
+    val refused = mutableStateMapOf<String, String>()
+    /** How each device looked at the first sign-in. The camera code writes and reads this. */
+    private val trust = ConcurrentHashMap<String, String>()
     val found = mutableStateListOf<Found>()
     var searching by mutableStateOf(false)
     /** Goes up each time the phone changes networks. */
@@ -173,6 +156,7 @@ object Model {
             myShade = all.optInt("shade").coerceIn(SHADES.indices)
             all.optJSONArray("people")?.objects()?.forEach { people += Person(it.getString("device"), it.getString("user"), it.getString("name"), it.getString("pass")) }
             all.getJSONArray("devices").objects().forEach { d ->
+                trust[d.getString("id")] = d.optString("trust")
                 devices += Device(d.getString("id"), d.getString("ip"), d.getString("xaddr"), d.getString("name"), d.getString("model"), d.optString("firmware"), d.optString("serial"),
                     d.getString("user"), d.getString("pass"), d.getBoolean("recorder"), d.getBoolean("live"),
                     d.getJSONArray("channels").objects().map { c ->
@@ -181,7 +165,7 @@ object Model {
             }
         }.onFailure {
             // Keep the damaged file, so that saving does not wipe out what is still in it.
-            note("saved cameras: $it")
+            note("saved cameras: ${it.javaClass.simpleName}") // the text could hold a piece of the file
             file.renameTo(File(app.filesDir, "cameras.damaged"))
             message = "Some saved cameras could not be read. Please add them again."
         }
@@ -191,7 +175,7 @@ object Model {
         val all = JSONObject().put("layout", columns).put("locked", locked).put("look", look).put("name", myName.trim()).put("shade", myShade)
             .put("people", JSONArray(people.map { JSONObject().put("device", it.device).put("user", it.user).put("name", it.name).put("pass", it.pass) })).put("devices", JSONArray(devices.map { d ->
             JSONObject().put("id", d.id).put("ip", d.ip).put("xaddr", d.xaddr).put("name", d.name).put("model", d.model).put("firmware", d.firmware).put("serial", d.serial)
-                .put("user", d.user).put("pass", d.pass).put("recorder", d.recorder).put("live", d.live).put("guest", d.guest).put("port", d.port).put("tls", d.tls)
+                .put("user", d.user).put("pass", d.pass).put("recorder", d.recorder).put("live", d.live).put("guest", d.guest).put("port", d.port).put("tls", d.tls).put("trust", trust[d.id] ?: "")
                 .put("channels", JSONArray(d.channels.map { c ->
                     JSONObject().put("source", c.source).put("vsc", c.vsc).put("name", c.name).put("number", c.number).put("streams", JSONArray(c.streams.map { JSONObject().put("profile", it.profile).put("encoder", it.encoder).put("w", it.w).put("h", it.h) }))
                 }))
@@ -220,9 +204,15 @@ object Model {
         devices.removeAll { it.id == d.id }
         people.removeAll { it.device == d.id }
         handles.remove(d.id)?.let { h -> scope.launch { runCatching { Core.ask("disconnect", "cam" to h) } } }
+        trust.remove(d.id)
+        refused.remove(d.id)
+        cache("${d.id}-people.json").delete()
         thumbs.keys.filter { it.startsWith(d.id) }.forEach { thumbs.remove(it); File(app.cacheDir, "$it.jpg").delete() }
         save()
     }
+
+    /** A file that may disappear at any time. */
+    fun cache(name: String) = File(app.cacheDir, name)
 
     /** Forgets everything on this phone except its look. */
     fun signOut() {
@@ -262,15 +252,32 @@ object Model {
     /** Signs in when needed, and gives the number the camera code uses for this device. */
     suspend fun connect(d: Device): Long = locks.getOrPut(d.id) { Mutex() }.withLock {
         handles[d.id]?.let { return it }
-        if (refused[d.id] == true) throw CoreError("login", "The camera refused this login.")
+        refused[d.id]?.let { throw CoreError(it, if (it == "login") "The camera refused this login." else "This does not look like the same device any more.") }
         try {
             val pass = runCatching { unlock(d.pass) }.getOrElse { throw CoreError("login", "Please type the password again.") }
-            (if (d.guest) Core.ask("join", "ip" to d.ip, "port" to d.port, "tls" to d.tls, "user" to d.user, "pass" to pass, "profile" to d.channels.first().streams.first().profile) as JSONObject
-            else Core.ask("connect", "ip" to host(d.ip), "xaddr" to d.xaddr, "user" to d.user, "pass" to pass) as JSONObject).getLong("cam").also { handles[d.id] = it }
+            val r = (if (d.guest) Core.ask("join", "ip" to d.ip, "port" to d.port, "tls" to d.tls, "user" to d.user, "pass" to pass, "profile" to d.channels.first().streams.first().profile, "trust" to trust[d.id])
+            else Core.ask("connect", "ip" to host(d.ip), "xaddr" to d.xaddr, "user" to d.user, "pass" to pass, "trust" to trust[d.id])) as JSONObject
+            looks(d, r)
+            r.getLong("cam").also { handles[d.id] = it }
         } catch (e: CoreError) {
             failed(d, e)
             throw e
         }
+    }
+
+    /** Remember how the device looks. Another one at its address is noticed then. */
+    fun looks(d: Device, answer: JSONObject) {
+        val now = answer.optString("trust")
+        if (now.isNotEmpty() && trust.put(d.id, now) != now) scope.launch { save() }
+    }
+
+    /** The user says that a device that looks different is fine, for example after an update or a repair. */
+    suspend fun accept(d: Device) {
+        trust.remove(d.id)
+        refused.remove(d.id)
+        // The same password, locked again: every screen that watches this device starts over.
+        val again = withContext(Dispatchers.IO) { runCatching { lock(unlock(d.pass)) }.getOrNull() }
+        change(devices.firstOrNull { it.id == d.id }?.copy(pass = again ?: d.pass) ?: return)
     }
 
     /** Ask a device something. */
@@ -286,8 +293,8 @@ object Model {
 
     fun failed(d: Device, e: CoreError) {
         note("${d.model}: ${e.message}")
-        if (e.kind == "login") {
-            refused[d.id] = true
+        if (e.kind == "login" || e.kind == "changed") {
+            refused[d.id] = e.kind
             handles.remove(d.id)
         }
     }
@@ -297,7 +304,7 @@ object Model {
     /** Sign in to a new device, or to a saved one with a new login. */
     suspend fun signIn(ip: String, xaddr: String, user: String, pass: String, old: Device? = null): Device {
         val at = xaddr.ifEmpty { if (':' in ip) "https://$ip/onvif/device_service" else "" }
-        val r = Core.ask("connect", "ip" to host(ip), "xaddr" to at, "user" to user, "pass" to pass) as JSONObject
+        val r = Core.ask("connect", "ip" to host(ip), "xaddr" to at, "user" to user, "pass" to pass, "trust" to old?.let { trust[it.id] }) as JSONObject
         val cam = r.getLong("cam")
         val recorder = r.getBoolean("recorder")
         val names = if (recorder) runCatching { (Core.ask("names", "cam" to cam) as JSONArray).strings() }.getOrDefault(emptyList()) else emptyList()
@@ -311,6 +318,7 @@ object Model {
         val d = Device(old?.id ?: UUID.randomUUID().toString().take(8), ip, at, name, model, r.getString("firmware"), r.getString("serial"), user, withContext(Dispatchers.IO) { lock(pass) }, recorder,
             old?.live ?: devices.none { it.recorder != recorder }, channels.map { c -> old?.channels?.firstOrNull { it.number == c.number }?.name?.ifEmpty { null }?.let { c.copy(name = it) } ?: c })
         handles[d.id] = cam
+        looks(d, r)
         refused.remove(d.id)
         up[d.id] = true
         near[d.id] = r.getBoolean("near")
@@ -322,22 +330,25 @@ object Model {
 
     /** Makes a login for one person on the recorder. It can watch, but not change anything. */
     suspend fun invite(d: Device, name: String): Person {
-        val user = "cm_" + name.lowercase().filter { it in 'a'..'z' }.take(10).ifEmpty { "family" } + (10..99).random()
-        val letters = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ"
-        val random = SecureRandom()
-        val pass = (1..12).map { letters[random.nextInt(letters.length)] }.joinToString("") + (100 + random.nextInt(900))
-        val r = ask(d, "invite", "user" to user, "pass" to pass, "memo" to name, "profile" to d.channels.first().streams.first().profile) as JSONObject
+        val r = ask(d, "invite", "name" to name, "profile" to d.channels.first().streams.first().profile) as JSONObject
         change(devices.first { it.id == d.id }.copy(port = r.getInt("port"), tls = r.getBoolean("tls")))
-        val p = Person(d.id, user, name, withContext(Dispatchers.IO) { lock("$pass ${r.getInt("rtsp")} ${"%06d".format(java.util.Locale.ROOT, random.nextInt(1_000_000))}") })
+        val p = Person(d.id, r.getString("user"), name, withContext(Dispatchers.IO) { lock("${r.getString("pass")} ${r.getInt("rtsp")} -") })
         people += p
         save()
         return p
     }
 
     /** The link and the code that opens it. */
-    suspend fun link(d: Device, p: Person): Pair<String, String> = withContext(Dispatchers.Default) {
-        val (pass, port, code) = unlock(p.pass).split(' ')
-        Invite(d.name, host(d.ip), d.port, d.tls, port.toInt(), p.user, Invite.seal(pass, code), d.channels.indices.map { d.title(it) }, d.channels.map { it.streams.first().w to it.streams.first().h }, p.name, d.channels.map { it.number }).link to code
+    suspend fun link(d: Device, p: Person): Pair<String, String> {
+        val (pass, port, code) = withContext(Dispatchers.IO) { unlock(p.pass) }.split(' ')
+        val r = Core.ask("make_link", "name" to d.name, "ip" to host(d.ip), "port" to d.port, "tls" to d.tls, "rtsp" to port.toInt(), "user" to p.user, "pass" to pass, "code" to code, "to" to p.name, "trust" to trust[d.id],
+            "cameras" to JSONArray(d.channels.mapIndexed { i, c -> JSONObject().put("number", c.number).put("name", d.title(i)).put("w", c.streams.first().w).put("h", c.streams.first().h) })) as JSONObject
+        val now = r.getString("code")
+        if (now != code) {
+            val locked = withContext(Dispatchers.IO) { lock("$pass $port $now") }
+            people.indexOfFirst { it.device == p.device && it.user == p.user }.takeIf { it >= 0 }?.let { people[it] = people[it].copy(pass = locked); save() }
+        }
+        return r.getString("link") to now
     }
 
     suspend fun uninvite(d: Device, user: String) {
@@ -348,15 +359,15 @@ object Model {
 
     /** Saves an invite. The cameras may be out of reach right now, so a missing answer is fine; only a refused login is not. */
     suspend fun join(i: Invite, code: String) {
-        val pass = withContext(Dispatchers.Default) { i.open(code) } ?: throw CoreError("code", "This code does not fit the invite. Please check it.")
+        val pass = Core.ask("open_link", "link" to i.link, "code" to code) as String
         val id = UUID.randomUUID().toString().take(8)
-        val d = Device(id, i.ip, "", i.name, "Shared with you", "", "", i.user, withContext(Dispatchers.IO) { lock(pass) }, recorder = true, live = true, guest = true, port = i.port, tls = i.tls,
-            channels = i.channels.mapIndexed { n, name -> Channel("", "", name, listOf(0, 1).map { s -> Quality("path:${i.rtsp}:/cam/realmonitor?channel=${i.numbers[n]}&subtype=$s", "", if (s == 0) i.sizes[n].first else 704, if (s == 0) i.sizes[n].second else 576) }, i.numbers[n]) })
+        val d = Device(id, i.ip, "", i.name, "Shared with you", "", "", i.user, withContext(Dispatchers.IO) { lock(pass) }, recorder = true, live = true, guest = true, port = i.port, tls = i.tls, channels = i.cameras)
+        trust[id] = i.trust
         try {
             connect(d)
             up[id] = true
         } catch (e: CoreError) {
-            if (e.kind == "login") { refused.remove(id); throw CoreError("login", "This invite does not work any more. Ask for a new one.") }
+            if (e.kind == "login" || e.kind == "changed") { refused.remove(id); trust.remove(id); throw CoreError(e.kind, "This invite does not work any more. Ask for a new one.") }
         }
         devices += d
         if (myName.isEmpty() && devices.size == 1) myName = i.to

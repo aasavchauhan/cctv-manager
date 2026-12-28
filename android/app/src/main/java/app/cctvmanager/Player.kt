@@ -162,7 +162,7 @@ class Player(private val app: Context, val source: Source) {
                     if (ended) break
                     Model.failed(source.device, e)
                     message = e.message ?: ""
-                    if (e.kind == "login") { state = Phase.Login; break }
+                    if (e.kind == "login" || e.kind == "changed") { state = Phase.Login; break }
                     if (e.kind == "unsupported" || source.from != null) { state = Phase.Failed; break }
                 } catch (e: Throwable) { // also when the phone runs out of memory
                     if (ended) break
@@ -199,6 +199,7 @@ class Player(private val app: Context, val source: Source) {
         private fun play(surface: Surface, onPicture: () -> Unit) {
             val cam = runBlocking { Model.connect(source.device) }
             val info = Core.now("play", "cam" to cam, "profile" to source.quality.profile, "sound" to source.sound, "from" to source.from, "channel" to source.device.channels[source.channel].number) as JSONObject
+            Model.looks(source.device, info)
             stream = info.getLong("stream")
             var recorder: Recorder? = null
             var speaker: Speaker? = null

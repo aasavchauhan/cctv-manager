@@ -72,7 +72,7 @@ fun SettingsScreen(d: Device, onBack: () -> Unit) {
     var channel by remember { mutableIntStateOf(0) }
     var signIn by remember { mutableStateOf(false) }
     val near = Model.near[d.id] == true && !d.guest
-    val refused = Model.refused[d.id] == true
+    val refused = Model.refused[d.id]
     val player = remember(d.id, d.pass, channel) { if (d.channels.isEmpty()) null else Player(app, Source(d, channel, hd = false)) }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
@@ -89,8 +89,9 @@ fun SettingsScreen(d: Device, onBack: () -> Unit) {
             d.channels.indices.forEach { Chip(d.title(it), it == channel) { channel = it } }
         }
         Column(Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp), Arrangement.spacedBy(20.dp)) {
-            val open = near && !refused
-            if (refused) Note("The camera did not accept the saved password. Tap to sign in again.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
+            val open = near && refused == null
+            if (refused == "changed") Note("This does not look like the same device any more. Tap to look into it.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
+            else if (refused != null) Note("The camera did not accept the saved password. Tap to sign in again.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
             else if (d.guest) Note("These cameras were shared with you. You can watch, but only the owner can change settings. The owner can see when you last watched.")
             else if (!near) Note("You can watch from anywhere, but settings open only on the camera's own network.", icon = Icons.Rounded.Lock)
             when (tab) {
@@ -169,7 +170,38 @@ private fun Level(label: String, o: JSONObject, onDone: (Int) -> Unit) {
 @Composable
 private fun QualityTab(d: Device, c: Channel) {
     c.streams.filter { it.encoder.isNotEmpty() }.distinctBy { it.encoder }.take(2).forEachIndexed { i, q -> Encoder(d, q, if (i == 0) "Full view and recordings" else "Small pictures and slow internet") }
+    Sound(d, c)
     if (c.vsc.isNotEmpty()) Texts(d, c)
+}
+
+/** The camera's microphone. Many cameras have none; then nothing shows here. */
+@Composable
+private fun Sound(d: Device, c: Channel) {
+    val scope = rememberCoroutineScope()
+    var mic by remember { mutableStateOf<JSONObject?>(null) }
+    LaunchedEffect(Unit) { mic = try { Model.ask(d, "mic", "channel" to c.number) as JSONObject } catch (e: Exception) { plain(e); null } }
+    val m = mic ?: return
+    var on by remember(m) { mutableStateOf(m.getBoolean("on")) }
+    var volume by remember(m) { mutableFloatStateOf(m.optDouble("volume", 0.0).toFloat()) }
+    fun send(what: String, value: Any) = scope.launch {
+        try { Model.ask(d, "set_mic", "channel" to c.number, what to value) } catch (e: Exception) {
+            Model.message = plain(e)
+            mic = JSONObject(m.toString()) // show again what the camera really has
+        }
+    }
+    Group("Sound") {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Microphone")
+                Text("In live video and recordings", color = Soft, style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(on, { on = it; send("on", it) })
+        }
+        if (!m.isNull("volume") && on) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Volume")
+            Slider(volume, { volume = it }, Modifier.weight(1f).padding(start = 16.dp), valueRange = 0f..100f, onValueChangeFinished = { send("volume", volume) })
+        }
+    }
 }
 
 @Composable

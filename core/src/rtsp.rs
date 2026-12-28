@@ -2,11 +2,10 @@
 use crate::log;
 use crate::net::{digest, random, read_reply, Conn, Fail};
 use crate::onvif::Camera;
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub type Flag = Arc<AtomicBool>;
@@ -32,27 +31,39 @@ impl Dial {
     }
 }
 
-/// Remembers which cameras only accept encrypted video.
-fn needs_tls() -> &'static Mutex<HashMap<(String, u16), bool>> {
-    static M: OnceLock<Mutex<HashMap<(String, u16), bool>>> = OnceLock::new();
-    M.get_or_init(Default::default)
+/// Invites carry the video address itself, as "path:554:/cam/realmonitor?channel=1&subtype=0".
+pub fn direct(profile: &str) -> Option<(u16, &str)> {
+    let (port, path) = profile.strip_prefix("path:")?.split_once(':')?;
+    Some((port.parse().ok()?, path)).filter(|p| p.1.starts_with('/'))
+}
+
+/// Port and path of the video.
+pub fn door(cam: &Camera, profile: &str) -> Result<(u16, String), Fail> {
+    if profile.is_empty() {
+        return Ok((554, String::new()));
+    }
+    match direct(profile) {
+        Some((port, path)) => Ok((port, path.into())),
+        None => cam.stream(profile),
+    }
 }
 
 pub fn dial(cam: &Camera, profile: &str) -> Result<Dial, Fail> {
-    let (port, path) = cam.stream(profile)?;
+    let (port, path) = door(cam, profile)?;
     dial_path(cam, port, &path)
 }
 
 pub fn dial_path(cam: &Camera, port: u16, path: &str) -> Result<Dial, Fail> {
-    let key = (cam.host.clone(), port);
-    let known = needs_tls().lock().unwrap().get(&key).copied();
-    let order = if known == Some(true) { [true, false] } else { [false, true] };
     let mut last = Fail::Offline("No video connection to this camera.".into());
+    // Encrypted first, and only encrypted once that has worked.
+    let order: &[bool] = match cam.trust.encrypted(port) { Some(true) => &[true], Some(false) => &[false], None => &[true, false] };
     for tls in order {
-        match dial_on(cam, port, path, tls) {
+        match dial_on(cam, port, path, *tls) {
             Err(e @ Fail::Offline(_)) => last = e,
             r => {
-                needs_tls().lock().unwrap().insert(key, tls);
+                if !tls && r.is_ok() {
+                    cam.trust.remember(port, "plain");
+                }
                 return r;
             }
         }
@@ -61,8 +72,9 @@ pub fn dial_path(cam: &Camera, port: u16, path: &str) -> Result<Dial, Fail> {
 }
 
 fn dial_on(cam: &Camera, port: u16, path: &str, tls: bool) -> Result<Dial, Fail> {
+    let first = tls && cam.trust.encrypted(port).is_none();
     let wait = Duration::from_secs(6);
-    let mut conn = Conn::open(&cam.host, port, tls, wait)?;
+    let mut conn = Conn::to(&cam.trust, &cam.host, port, tls, if first { Duration::from_millis(2500) } else { wait })?;
     let url = format!("rtsp://{}:{port}{path}", cam.host);
     let (user, pass) = cam.login();
     let mut buf = vec![];
@@ -131,7 +143,7 @@ fn next_message(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 /// The status line, when the camera refused a request.
 fn refusal(data: &[u8]) -> Option<String> {
     let line = data.strip_prefix(b"RTSP/1.0 ")?.split(|b| *b == b'\r').next()?;
-    (line.first()? >= &b'4').then(|| String::from_utf8_lossy(line).into())
+    (line.first()? >= &b'3').then(|| String::from_utf8_lossy(line).into())
 }
 
 /// Put the real address and the login into a request from FFmpeg.
@@ -164,7 +176,7 @@ pub fn relay(mut d: Dial, stop: Flag) -> io::Result<String> {
         let _ = d.conn.socket().set_nonblocking(true);
         if let Err(e) = pump(&mut ff, &mut d, &local, &key, &stop) {
             if !stop.load(Relaxed) {
-                log(&format!("video {}: connection ended: {e}", d.url));
+                log(&format!("video: connection ended: {e}"));
             }
         }
         let _ = ff.shutdown(std::net::Shutdown::Both);
@@ -183,6 +195,9 @@ fn pump(ff: &mut TcpStream, d: &mut Dial, local: &str, key: &str, stop: &AtomicB
                 (idle, heard) = (false, Instant::now());
                 if let Some(why) = refusal(&chunk[..n]) {
                     log(&format!("video: camera answered \"{why}\" to {asked}"));
+                    if why.starts_with('3') {
+                        return Ok(()); // FFmpeg would follow it to another device
+                    }
                 }
                 send_all(ff, &chunk[..n], stop)?;
             }
@@ -202,8 +217,8 @@ fn pump(ff: &mut TcpStream, d: &mut Dial, local: &str, key: &str, stop: &AtomicB
                     trusted = true;
                     let Some(m) = sign(m, local, d) else { return Ok(()) };
                     if m[0] != b'$' {
-                        // Address only: the login is on a later line and must stay out of the log.
-                        asked = String::from_utf8_lossy(&m).lines().next().unwrap_or("").to_string();
+                        // The address stays out of the log: some cameras put the login in it.
+                        asked = String::from_utf8_lossy(&m).split(' ').next().unwrap_or("").to_string();
                     }
                     send_all(&mut d.conn, &m, stop)?;
                 }

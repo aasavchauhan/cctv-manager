@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "camcore"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "if-addrs",
@@ -235,6 +235,7 @@ dependencies = [
  "ring",
  "roxmltree",
  "rustls",
+ "serde_json",
  "sha1",
  "sha2",
  "socket2",
@@ -243,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "camcore-android"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "camcore",
@@ -266,12 +267,13 @@ dependencies = [
 
 [[package]]
 name = "cctv-manager"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "camcore",
  "eframe",
  "image",
+ "qrcode",
  "rfd",
  "serde",
  "serde_json",

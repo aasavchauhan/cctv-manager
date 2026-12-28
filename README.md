@@ -5,7 +5,7 @@
   <a href="../../releases/latest"><b>Download</b></a> ·
   <a href="#start">Start</a> ·
   <a href="#cameras-that-work">Cameras</a> ·
-  <a href="#questions">Questions</a> ·
+  <a href="#faqs">FAQs</a> ·
   <a href="CONTRIBUTING.md">Help out</a>
 </p>
 <p align="center"><sub>Made with ❤️ in India</sub></p>
@@ -23,13 +23,13 @@ The apps that come with many cameras are slow, full of ads, or want an account. 
 ## What it does
 
 - **One password.** Sign in to your recorder once and see every camera.
-- **A calm home page** with the last picture of each camera. It uses no video data until you tap Watch live. *Android*
+- **A calm home page** with the last picture of each camera. It uses no video data until you open Live.
 - **Live view** of all cameras. The layout fits itself to the number of cameras. One tap shows a camera in full quality, with zoom and sound.
 - **Photos and recordings**, saved on your phone or PC in the camera's own quality.
-- **Old recordings** from the recorder: pick a day and drag the time ruler. *Android*
-- **Family.** Invite someone with a link or a QR code and a 6-digit code. They can watch but not change anything, you see when they last watched, and you can remove them at any time. *Android*
-- **Camera settings:** picture, day and night, video quality, text on the video, clock, network address, restart.
-- **Light and dark**, and a lock with your fingerprint. *Android*
+- **Old recordings** from the recorder: pick a day and drag the time ruler.
+- **Family.** Invite someone with a link or a QR code and a code. They can watch but not change anything, you see when they last watched, and you can remove them at any time.
+- **Camera settings:** picture, day and night, video quality, microphone, text on the video, clock, network address, restart.
+- **Light and dark.** The phone app can also lock itself with your fingerprint.
 - **Private.** Passwords stay encrypted on your device, and nothing is sent anywhere else.
 
 ## Start
@@ -67,7 +67,7 @@ The app uses [ONVIF](https://www.onvif.org), a standard that most IP cameras sha
 
 **Did yours work?** [Tell us](../../issues/new?template=camera.yml). It takes a minute and helps the next person.
 
-## Questions
+## FAQs
 
 <details><summary>Which password do I need?</summary>
 
@@ -117,13 +117,12 @@ Nothing. No ads, no subscription. Volunteers make it.
 
 </details>
 
-More answers are in the app, under Settings, Questions and answers. Something else? [Open an issue](../../issues/new/choose).
+More answers are in the app, under Settings, FAQs. Something else? [Open an issue](../../issues/new/choose).
 
 ## Not there yet
 
 - Alerts when something moves
 - Old recordings and family for Hikvision and other brands
-- Old recordings in the Windows app
 - Play Store and iPhone
 
 Want to build one of these? Start with [CONTRIBUTING.md](CONTRIBUTING.md). A pretend camera is included, so you do not need a real one.

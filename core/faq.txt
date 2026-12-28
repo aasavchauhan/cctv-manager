@@ -1,0 +1,55 @@
+# Getting started
+? The app does not find my cameras
+Check that this device is on the same Wi-Fi or cable network as the cameras, and that the recorder is switched on. A guest Wi-Fi often keeps devices apart, so use the main one.
+
+Still nothing? You can type the address yourself. The recorder shows it in its own menu under Network, and your router has a list of devices. It looks like 192.168.0.100.
+? Which password do I need?
+The password of the recorder, not the one of your Wi-Fi. It is the same one you type on the screen that is connected to the recorder. The person who installed the cameras usually chose it.
+? I do not know the password
+Ask the person who installed the cameras. Most recorders also have "Forgot password" on their own screen. The app cannot read or reset it.
+? It says the password is wrong, but it is right
+Check capital letters and the user name, which is usually admin. After a few wrong tries most devices lock themselves for about half an hour, even for the right password. Wait, then try once more.
+
+Hikvision needs a separate user that you add under ONVIF.
+?w Which cameras work?
+CP PLUS and Dahua work with everything. Trueview works on models with ONVIF. Hikvision, TP-Link Tapo, Imou and EZVIZ need a change first: switch on ONVIF, or make a camera account in their app. For other brands, look for the word ONVIF on the box or in the manual.
+
+Cameras that only work with their maker's app, such as Ring, Nest, most Xiaomi cameras and most battery cameras, do not work.
+
+# Watching
+? Can I watch when I am not at home?
+Yes, with a VPN to your home. Many routers have one built in, often called WireGuard or OpenVPN. Switch it on when you are away, and the app works as if you were at home.
+
+Please do not open your cameras to the internet without a VPN. That is how cameras get broken into.
+? The video stops or is slow
+Go closer to the Wi-Fi router and try again, or use a cable. Wi-Fi extenders often make video slower. Fewer cameras at the same time also help.
+? One camera stays black
+The recorder gets no picture from that camera. Check its power and its cable. If the camera works on the recorder's own screen, please tell us on the project page.
+?a Where are my photos and videos?
+In your phone's gallery, in the album "CCTV Manager".
+?w Where are my photos and videos?
+In the folder "CCTV Manager" inside your Videos folder. In the live view, "Saved files" opens it and lets you choose another one.
+? Why are there no old recordings?
+Only recorders keep old video, and the app can read it from CP PLUS and Dahua recorders for now. If a day is empty, the recorder did not record, or its disk was full and it wrote over that day.
+? Can the app tell me when something moves?
+Not yet. It is on our list.
+
+# Family
+? How do I share the cameras?
+Open Family and choose "Invite someone". Send the link, and tell the person the code yourself. They get their own login that can only watch.
+? What can I see about them?
+When each person last watched, and their visits of the last 30 days. The recorder keeps this list. The invite tells them about it.
+? Someone should not watch any more
+Open Family, choose the name and then "Remove". It works at once.
+? A phone was lost or stolen
+If it belonged to a family member, remove that person under Family. If it was yours, change the password on the recorder.
+
+# The app
+? Does the app send my video or password anywhere?
+No. It talks only to your own cameras. There is no account with us and no cloud, so there is nothing we could see.
+? What does it cost?
+Nothing. There are no ads and no subscription. The app is made by volunteers.
+?a I have a new phone
+Install the app there and sign in again with the recorder password. On the old phone, open Settings, tap your profile and choose "Sign out on this phone".
+?w I have a new PC
+Install the app there and sign in again with the recorder password. On the old PC, open Cameras and remove the devices from the list.

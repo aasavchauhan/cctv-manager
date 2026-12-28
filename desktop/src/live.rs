@@ -1,11 +1,14 @@
 //! Live view: all cameras in a grid, or one camera in full quality with zoom.
-use crate::app::{App, Dev, Status};
+use crate::app::{App, Dev, Page, Status};
+use crate::home::{save_picture, still_file};
 use crate::theme::*;
 use crate::onvif::Stream;
-use crate::video::{fit, photo, Player, Recorder, State};
-use eframe::egui::{self, Align, Color32, Context, FontId, Layout, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
+use crate::video::{fit, photo, Player, Recorder, Sound, State};
+use eframe::egui::{self, Align, Color32, ColorImage, Context, FontId, Layout, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 type Source = (u64, usize);
 
@@ -20,25 +23,51 @@ pub struct Tile {
     tex: Option<TextureHandle>,
     /// Another tile's picture, shown until this one has its own.
     stand_in: Option<TextureHandle>,
+    last: Option<Arc<ColorImage>>,
+    /// Where Home finds the last picture, and when it was saved.
+    keep: Option<(PathBuf, Option<Instant>)>,
 }
 
 impl Tile {
-    pub fn start(d: &Dev, ch: usize, big: bool, ctx: &Context) -> Option<Tile> {
-        let (cam, streams) = (d.cam.clone()?, &d.channels.get(ch)?.streams);
+    fn make(d: &Dev, ch: usize, big: bool, from: Option<String>, ctx: &Context) -> Option<Tile> {
+        let streams = &d.channels.get(ch)?.streams;
         let s = if big { streams.first()? } else { streams.last()? };
         let size = fit(true_width(s, streams.first()?), s.h, if big { (2560, 1440) } else { (960, 720) });
-        Some(Tile { player: Player::start(cam, s.profile.clone(), size, ctx.clone()), tex: None, stand_in: None })
+        Some(Tile { player: Player::start(d.source(ch, big, from)?, size, ctx.clone()), tex: None, stand_in: None, last: None, keep: None })
+    }
+
+    pub fn start(d: &Dev, ch: usize, big: bool, ctx: &Context) -> Option<Tile> {
+        let t = Self::make(d, ch, big, None, ctx)?;
+        Some(Tile { keep: Some((still_file(d, ch), None)), ..t })
+    }
+
+    /// Old video from a moment like "2026-12-28 10:15:30".
+    pub fn old(d: &Dev, ch: usize, from: &str, ctx: &Context) -> Option<Tile> {
+        Self::make(d, ch, true, Some(from.into()), ctx)
     }
 
     pub fn refresh(&mut self, ctx: &Context) -> State {
         if let Some(img) = self.player.take() {
+            let img = Arc::new(img);
             match &mut self.tex {
-                Some(t) => t.set(img, TextureOptions::LINEAR),
-                None => self.tex = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
+                Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
+                None => self.tex = Some(ctx.load_texture("video", img.clone(), TextureOptions::LINEAR)),
             }
-            self.stand_in = None;
+            if let Some((file, at)) = self.keep.as_mut().filter(|k| k.1.is_none_or(|t| t.elapsed().as_secs() >= 20)) {
+                *at = Some(Instant::now());
+                save_picture(img.clone(), file.clone(), true, |_| {});
+            }
+            (self.stand_in, self.last) = (None, Some(img));
         }
         self.player.state()
+    }
+
+    pub fn last(&self) -> Option<Arc<ColorImage>> {
+        self.last.clone()
+    }
+
+    pub fn played(&self) -> f32 {
+        self.player.played()
     }
 
     #[cfg(feature = "selftest")]
@@ -49,25 +78,30 @@ impl Tile {
     /// Draw inside `area` and return the part the picture really covers.
     pub fn draw(&self, ui: &Ui, area: Rect, uv: Rect, state: &State) -> Rect {
         let p = ui.painter().with_clip_rect(area);
-        p.rect_filled(area, 4, Color32::from_rgb(6, 7, 9));
+        p.rect_filled(area, 8, Color32::from_rgb(6, 7, 9));
         let mut inner = area;
         if let Some(t) = self.tex.as_ref().or(self.stand_in.as_ref()) {
             let s = t.size_vec2();
             inner = Rect::from_center_size(area.center(), s * (area.width() / s.x).min(area.height() / s.y));
-            p.image(t.id(), inner, uv, Color32::WHITE);
+            // Fades in, so that a wall of cameras does not flicker.
+            let seen = ui.ctx().animate_bool_with_time(egui::Id::new(("picture", t.id())), true, 0.25);
+            egui::Image::new((t.id(), inner.size())).uv(uv).corner_radius(8).tint(Color32::from_white_alpha((seen * 255.0) as u8)).paint_at(ui, inner);
         }
         let msg = match state {
             State::Connecting => "Connecting...",
             State::Waiting(m) => m,
-            State::Refused => "Login refused",
+            State::Refused("changed") => "This does not look like the same device any more. Look into it on the Cameras page.",
+            State::Refused(_) => "The password was not accepted. Sign in again on the Cameras page.",
+            State::Ended => "The end of this day's video",
+            State::Failed(m) => m,
             State::Playing => "",
         };
         if !msg.is_empty() {
             if self.tex.is_some() || self.stand_in.is_some() {
                 p.rect_filled(area, 4, Color32::from_black_alpha(140));
             }
-            let g = p.layout(msg.into(), FontId::proportional(14.0), SOFT, area.width() - 30.0);
-            p.galley(area.center() - g.size() / 2.0, g, SOFT);
+            let g = p.layout(msg.into(), FontId::proportional(14.0), ON_VIDEO, area.width() - 30.0);
+            p.galley(area.center() - g.size() / 2.0, g, ON_VIDEO);
         }
         inner
     }
@@ -81,12 +115,13 @@ pub struct Live {
     recs: BTreeMap<Source, (String, Recorder)>,
     zoom: f32,
     center: Pos2,
+    sound: Option<(Source, Sound)>,
 }
 
 impl Live {
     pub fn pause(&mut self) {
         self.tiles.clear();
-        self.big = None;
+        (self.big, self.sound) = (None, None);
     }
 
     pub fn watch(&mut self, d: &Dev) {
@@ -120,13 +155,13 @@ impl Live {
     }
 }
 
-fn file_name(name: &str, ext: &str) -> String {
+pub fn file_name(name: &str, ext: &str) -> String {
     let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let (y, mo, d, h, mi, s) = local_now();
     format!("{} {y}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}.{ext}", clean.trim().trim_end_matches('.'))
 }
 
-fn short(f: &std::path::Path) -> String {
+pub fn short(f: &std::path::Path) -> String {
     f.file_name().unwrap_or_default().to_string_lossy().into()
 }
 
@@ -144,7 +179,7 @@ impl App {
         // The recorder usually shows the same cameras again, so its channels start hidden.
         let cameras = self.devs.iter().any(|d| d.status == Status::Ready && !d.recorder());
         self.devs.iter().filter(|d| d.status == Status::Ready).flat_map(|d| {
-            (0..d.channels.len()).map(move |i| {
+            (0..d.channels.len()).filter(|i| !d.channels[*i].streams.is_empty()).map(move |i| {
                 let on = self.data.shown.get(&format!("{}/{i}", d.key())).copied().unwrap_or(!(d.recorder() && cameras));
                 ((d.id, i), d.channel_title(i), on)
             })
@@ -153,6 +188,11 @@ impl App {
 
     fn target(&self) -> Option<Source> {
         self.live.big.as_ref().map(|b| b.0).or(self.live.selected)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn close_big(&mut self) {
+        self.live.big = None;
     }
 
     pub fn open_big(&mut self, s: Source) {
@@ -211,7 +251,28 @@ impl App {
         Some((dir.join(file_name(&d.channel_title(s.1), ext)), d))
     }
 
+    /// Sound belongs to the big picture only.
+    fn keep_sound(&mut self) {
+        let big = self.live.big.as_ref().map(|b| b.0);
+        if self.live.sound.as_ref().is_some_and(|s| Some(s.0) != big) {
+            self.live.sound = None;
+        }
+        if self.live.sound.as_ref().is_some_and(|s| s.1.silent.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.live.sound = None;
+            self.note("This camera has no sound.", false);
+        }
+    }
+
+    pub fn toggle_sound(&mut self) {
+        if self.live.sound.take().is_some() {
+            return;
+        }
+        let Some(s) = self.live.big.as_ref().map(|b| b.0) else { return };
+        self.live.sound = self.dev(s.0).and_then(|d| d.source(s.1, true, None)).map(|x| (s, Sound::start(x, self.ctx.clone())));
+    }
+
     pub fn live_page(&mut self, ui: &mut Ui) {
+        self.keep_sound();
         let all = self.sources();
         let shown: Vec<_> = all.iter().filter(|s| s.2).cloned().collect();
         if self.target().is_some_and(|t| !all.iter().any(|s| s.0 == t)) {
@@ -233,12 +294,15 @@ impl App {
             self.ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if shown.is_empty() && self.live.big.is_none() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                let (t, m) = if all.is_empty() { ("Nothing to watch yet", "Sign in to a camera on the Devices page first.") } else { ("All cameras are hidden", "Choose what to show with the Cameras button above.") };
-                ui.label(RichText::new(t).size(18.0));
-                ui.label(muted(m));
-            });
+            let away = self.away();
+            let wait = self.searching || self.devs.iter().any(|d| d.status == Status::SigningIn);
+            let (t, m, b) = if !all.is_empty() { ("All cameras are hidden", "Choose what to show with the Cameras button above.", "") }
+                else if let Some(t) = &away { ("Your cameras are out of reach", t.as_str(), "") }
+                else if wait { ("Connecting to your cameras", "This takes a few seconds.", "") }
+                else { ("Nothing to watch yet", "Sign in to a camera first.", "Go to Cameras") };
+            if empty(ui, t, m, b) {
+                self.page = Page::Devices;
+            }
             return;
         }
         self.live.tiles.retain(|k, _| shown.iter().any(|s| s.0 == *k));
@@ -253,8 +317,8 @@ impl App {
         let mut refused = None;
         if let Some((s, mut t)) = self.live.big.take() {
             let st = t.refresh(&self.ctx);
-            if st == State::Refused {
-                refused = Some(s.0);
+            if let State::Refused(why) = st {
+                refused = Some((s.0, why));
             }
             let r = ui.allocate_rect(area, Sense::click_and_drag());
             let title = all.iter().find(|x| x.0 == s).map(|x| x.1.clone()).unwrap_or_default();
@@ -272,13 +336,13 @@ impl App {
                 let r = ui.allocate_rect(cell, Sense::click());
                 let Some(t) = self.live.tiles.get_mut(s) else { continue };
                 let st = t.refresh(&self.ctx);
-                if st == State::Refused {
-                    refused = Some(s.0);
+                if let State::Refused(why) = st {
+                    refused = Some((s.0, why));
                 }
                 t.draw(ui, cell, FULL, &st);
                 tag(ui, cell, title, 1.0, self.live.recs.contains_key(s));
                 if self.live.selected == Some(*s) && shown.len() > 1 {
-                    ui.painter().rect_stroke(cell, 4, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(cell, 8, egui::Stroke::new(2.0_f32, AMBER), egui::StrokeKind::Inside);
                 }
                 if r.clicked() {
                     self.live.selected = Some(*s);
@@ -291,8 +355,8 @@ impl App {
                 self.open_big(s);
             }
         }
-        if let Some(id) = refused {
-            self.refused(id);
+        if let Some((id, why)) = refused {
+            self.refused(id, why);
         }
     }
 
@@ -318,11 +382,14 @@ impl App {
 
     fn live_bar(&mut self, ui: &mut Ui, all: &[(Source, String, bool)]) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Live view").size(23.0).strong());
+            title(ui, "Live view");
             ui.add_space(8.0);
             if self.live.big.is_some() {
                 if ui.button("Show all").clicked() {
                     self.live.big = None;
+                }
+                if ui.button(if self.live.sound.is_some() { "Sound off" } else { "Sound on" }).clicked() {
+                    self.toggle_sound();
                 }
                 ui.label(muted("Scroll to zoom, drag to move"));
             } else if !all.is_empty() {
@@ -340,11 +407,7 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button("Use another folder").clicked() {
-                        let start = self.data.folder();
-                        self.bg(move || rfd::FileDialog::new().set_directory(start).pick_folder(), |a, f| if f.is_some() {
-                            a.data.folder = f;
-                            a.save();
-                        });
+                        self.pick_folder();
                         ui.close_menu();
                     }
                 });
@@ -383,7 +446,7 @@ fn tag(ui: &Ui, area: Rect, title: &str, zoom: f32, rec: bool) {
     let t = if zoom > 1.01 { format!("{title}   {zoom:.1}x") } else { title.into() };
     let g = p.layout_no_wrap(t, FontId::proportional(13.0), Color32::WHITE);
     let r = Rect::from_min_size(area.left_bottom() - Vec2::new(0.0, 26.0), Vec2::new(g.size().x + 18.0, 26.0));
-    p.rect_filled(r, 0, Color32::from_black_alpha(170));
+    p.rect_filled(r, egui::CornerRadius { nw: 0, ne: 8, sw: 8, se: 0 }, Color32::from_black_alpha(170));
     p.galley(r.min + Vec2::new(9.0, 13.0 - g.size().y / 2.0), g, Color32::WHITE);
     if rec {
         let r = Rect::from_min_size(area.right_top() + Vec2::new(-58.0, 8.0), Vec2::new(50.0, 22.0));
@@ -403,7 +466,9 @@ pub fn grid(area: Rect, n: usize) -> Vec<Rect> {
     };
     let Some(cols) = (1..=n).max_by(|a, b| size(*a).0.total_cmp(&size(*b).0)) else { return vec![] };
     let (_, w, h) = size(cols);
-    (0..n).map(|i| Rect::from_min_size(area.min + Vec2::new((i % cols) as f32 * (w + gap), (i / cols) as f32 * (h + gap)), Vec2::new(w, h))).collect()
+    let last = n % cols; // a last row that is not full goes to the middle
+    let shift = |i: usize| if last > 0 && i >= n - last { (cols - last) as f32 * (w + gap) / 2.0 } else { 0.0 };
+    (0..n).map(|i| Rect::from_min_size(area.min + Vec2::new((i % cols) as f32 * (w + gap) + shift(i), (i / cols) as f32 * (h + gap)), Vec2::new(w, h))).collect()
 }
 
 #[cfg(test)]

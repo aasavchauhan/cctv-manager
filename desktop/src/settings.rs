@@ -2,6 +2,7 @@
 use crate::app::{open_outside, App, Dev, Dialog, Page, Status};
 use crate::find;
 use crate::live::{Tile, FULL};
+use camcore::mic::{self, Mic};
 use crate::net::Fail;
 use crate::onvif::{mask_of, now, Camera, Clock, Codec, Network, Res};
 use crate::theme::*;
@@ -77,6 +78,8 @@ pub struct Setup {
     preview: Option<((u64, usize), Tile)>,
     pub pic: Load<Pic>,
     pub vid: Load<Vec<Enc>>,
+    /// What the camera said, and what is on the screen.
+    pub mic: Load<(Mic, Mic)>,
     pub txt: Load<Vec<(El, El)>>,
     pub net: Load<NetForm>,
     pub clk: Load<ClockForm>,
@@ -166,15 +169,20 @@ impl App {
     }
 
     pub fn settings_page(&mut self, ui: &mut Ui) {
-        let ready: Vec<Dev> = self.devs.iter().filter(|d| d.status == Status::Ready).cloned().collect();
-        ui.label(RichText::new("Camera settings").size(23.0).strong());
+        let ready: Vec<Dev> = self.devs.iter().filter(|d| d.status == Status::Ready && !d.s.guest).cloned().collect();
+        ui.horizontal(|ui| {
+            if ui.button("Back").clicked() {
+                self.page = Page::Devices;
+            }
+            title(ui, "Camera settings");
+        });
         ui.add_space(8.0);
         if ready.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No camera is signed in").size(18.0));
-                ui.label(muted("Sign in to a camera on the Devices page first."));
-                if ui.add(primary("Go to Devices")).clicked() {
+                ui.label(muted("Sign in to a camera first."));
+                if ui.add(primary("Go to Cameras")).clicked() {
                     self.page = Page::Devices;
                 }
             });
@@ -191,9 +199,9 @@ impl App {
                 }
             });
             if d.channels.len() > 1 {
-                ComboBox::from_id_salt("channel").width(130.0).selected_text(format!("Channel {}", self.setup.ch + 1)).show_ui(ui, |ui| {
+                ComboBox::from_id_salt("channel").width(130.0).selected_text(d.channel_title(self.setup.ch)).show_ui(ui, |ui| {
                     for i in 0..d.channels.len() {
-                        if ui.selectable_label(i == self.setup.ch, format!("Channel {}", i + 1)).clicked() {
+                        if ui.selectable_label(i == self.setup.ch, d.channel_title(i)).clicked() {
                             self.setup.choose(d.id, i);
                         }
                     }
@@ -245,16 +253,18 @@ impl App {
         if self.setup.preview.as_ref().is_none_or(|p| p.0 != key) {
             self.setup.preview = Tile::start(d, key.1, false, &self.ctx).map(|t| (key, t));
         }
-        let mut refused = false;
+        let mut refused = None;
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(egui::vec2(w, (w * 9.0 / 16.0).min(ui.available_height())), Sense::hover());
         if let Some((_, t)) = &mut self.setup.preview {
             let st = t.refresh(&self.ctx);
-            refused = st == crate::video::State::Refused;
+            if let crate::video::State::Refused(why) = st {
+                refused = Some(why);
+            }
             t.draw(ui, r, FULL, &st);
         }
-        if refused {
-            self.refused(d.id);
+        if let Some(why) = refused {
+            self.refused(d.id, why);
         }
     }
 
@@ -263,7 +273,7 @@ impl App {
         match l {
             Load::Ready(_) => (true, false),
             Load::Failed(e) => {
-                ui.colored_label(BAD, e);
+                ui.colored_label(bad(), e);
                 (false, ui.button("Try again").clicked())
             }
             _ => {
@@ -406,6 +416,11 @@ impl App {
         if again {
             self.setup.vid = Load::Idle;
         }
+        if let (Load::Idle, Load::Ready(_)) = (&self.setup.mic, &self.setup.vid) {
+            self.setup.mic = Load::Busy;
+            let n = d.number(self.setup.ch);
+            self.cam_job(move |c, _, _| mic::mic(c, n), |a, r| a.setup.mic = match r { Ok(m) => Load::Ready((m.clone(), m)), Err(e) => Load::Failed(e.to_string()) });
+        }
         let saving = self.setup.saving;
         let Load::Ready(list) = &mut self.setup.vid else { return };
         let mut send = None;
@@ -442,6 +457,28 @@ impl App {
                     });
                 }
             });
+        }
+        // Many cameras have no microphone. Then there is simply nothing here.
+        let Load::Ready((was, now)) = &mut self.setup.mic else { return };
+        let mut send = None;
+        card(ui, |ui| {
+            ui.label(RichText::new("Sound").strong());
+            ui.add_space(4.0);
+            ui.checkbox(&mut now.on, "Microphone on, in live video and recordings");
+            if let Some(v) = &mut now.volume {
+                ui.add_enabled_ui(now.on, |ui| ui.horizontal(|ui| {
+                    ui.label("Volume");
+                    ui.add(Slider::new(v, 0..=100));
+                }));
+            }
+            ui.add_space(6.0);
+            if ui.add_enabled(now != was && !saving, primary("Save ")).clicked() {
+                send = Some(((now.on != was.on).then_some(now.on), now.volume.filter(|_| now.volume != was.volume)));
+            }
+        });
+        if let Some((on, volume)) = send {
+            let n = d.number(self.setup.ch);
+            self.save_job("Sound settings saved.", move |c, _, _| mic::set_mic(c, n, on, volume), |a| a.setup.mic = Load::Idle);
         }
     }
 
@@ -516,7 +553,7 @@ impl App {
         let same = (f.dhcp, &f.ip, &f.mask, &f.gateway, &f.dns) == (start.dhcp, &start.ip, &start.mask, &start.gateway, &start.dns);
         let check = if same { Ok(f.first.clone()) } else { f.check() };
         if let Err(e) = &check {
-            ui.colored_label(BAD, e);
+            ui.colored_label(bad(), e);
         }
         if ui.add_enabled(check.is_ok() && !same && !saving, primary("Save")).clicked() {
             let (n, id, old) = (check.unwrap(), d.id, f.first.clone());
@@ -588,7 +625,7 @@ impl App {
         let Load::Ready(f) = &mut self.setup.clk else { return };
         let mut send = None;
         if let Some(g) = f.gap {
-            ui.label(RichText::new(gap_text(g)).size(16.0).color(if g.abs() < 30 { GOOD } else { WARN }));
+            ui.label(RichText::new(gap_text(g)).size(16.0).color(if g.abs() < 30 { good() } else { warn() }));
         }
         if !f.first.zone.is_empty() {
             ui.label(muted(format!("Time zone on the camera: {}", f.first.zone)));

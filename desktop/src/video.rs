@@ -5,24 +5,53 @@
 use crate::net::Fail;
 use crate::onvif::Camera;
 use crate::store::log;
-use camcore::rtsp::{dial, relay, Flag};
+use camcore::recordings;
+use camcore::rtsp::{dial, dial_path, door, relay, Dial, Flag};
 use eframe::egui::{ColorImage, Context};
+use std::cell::{Cell, UnsafeCell};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Media::Audio::*;
 
+/// Only the copy that came with the app, never one that happens to be on this PC. Test builds may name another one.
 pub fn ffmpeg() -> PathBuf {
-    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe"))).filter(|p| p.exists());
-    near.or_else(|| std::env::var_os("CAMMAN_FFMPEG").map(Into::into)).unwrap_or_else(|| "ffmpeg.exe".into())
+    let near = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ffmpeg.exe"))).unwrap_or_default();
+    if cfg!(any(debug_assertions, feature = "selftest")) && !near.exists() {
+        return std::env::var_os("CAMMAN_FFMPEG").map(Into::into).unwrap_or(near);
+    }
+    near
+}
+
+/// What to play: live video, or old video from a moment on.
+#[derive(Clone)]
+pub struct Source {
+    pub cam: Arc<Camera>,
+    pub profile: String,
+    /// The place on the recorder, and a time like "2026-12-28 10:15:30".
+    pub old: Option<(u32, String)>,
+}
+
+impl Source {
+    fn dial(&self) -> Result<Dial, Fail> {
+        let Some((number, from)) = &self.old else { return dial(&self.cam, &self.profile) };
+        let path = recordings::address(*number, from).ok_or_else(|| Fail::Other("This time is not valid.".into()))?;
+        // Old video comes from the same door as live video.
+        dial_path(&self.cam, door(&self.cam, &self.profile)?.0, &path)
+    }
+    /// Recorders send old video as fast as they can. FFmpeg slows it down to the real speed.
+    fn pace(&self) -> &'static [&'static str] {
+        if self.old.is_some() { &["-re"] } else { &[] }
+    }
 }
 
 /// `tracks` names what to ask the camera for. Extra tracks, like event data, are left alone.
-fn start(input: &str, tracks: &str, args: &[&str], out: Stdio) -> io::Result<Child> {
+fn start(input: &str, tracks: &str, pace: &[&str], args: &[&str], out: Stdio) -> io::Result<Child> {
     let mut c = Command::new(ffmpeg());
-    c.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp", "-allowed_media_types", tracks, "-fflags", "nobuffer", "-flags", "low_delay",
+    c.args(pace).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp", "-allowed_media_types", tracks, "-fflags", "nobuffer", "-flags", "low_delay",
             "-probesize", "1000000", "-analyzeduration", "1000000", "-i", input]);
     c.args(args).stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     #[cfg(windows)]
@@ -65,12 +94,17 @@ pub enum State {
     Connecting,
     Playing,
     Waiting(String),
-    Refused,
+    /// Leave the device alone until the user has looked: "login" or "changed".
+    Refused(&'static str),
+    /// Old video only.
+    Ended,
+    Failed(String),
 }
 
 struct Shared {
     frame: Mutex<Option<ColorImage>>,
     state: Mutex<State>,
+    began: Mutex<Option<Instant>>,
 }
 
 pub struct Player {
@@ -87,9 +121,9 @@ pub fn fit(w: u32, h: u32, max: (u32, u32)) -> (u32, u32) {
 }
 
 impl Player {
-    pub fn start(cam: Arc<Camera>, profile: String, size: (u32, u32), ctx: Context) -> Player {
+    pub fn start(src: Source, size: (u32, u32), ctx: Context) -> Player {
         let stop: Flag = Default::default();
-        let shared = Arc::new(Shared { frame: Mutex::new(None), state: Mutex::new(State::Connecting) });
+        let shared = Arc::new(Shared { frame: Mutex::new(None), state: Mutex::new(State::Connecting), began: Mutex::new(None) });
         let (st, sh) = (stop.clone(), shared.clone());
         std::thread::spawn(move || {
             let set = |s: State| {
@@ -99,7 +133,10 @@ impl Player {
             let mut wait = 2;
             while !st.load(Relaxed) {
                 let began = Instant::now();
-                let r = play(&cam, &profile, size, &st, |img| {
+                let mut any = false;
+                let r = play(&src, size, &st, |img| {
+                    any = true;
+                    sh.began.lock().unwrap().get_or_insert_with(Instant::now);
                     *sh.frame.lock().unwrap() = Some(img);
                     set(State::Playing);
                 });
@@ -107,15 +144,19 @@ impl Player {
                     return;
                 }
                 let why = match r {
-                    Err(Fail::Login(_)) => {
-                        // Never repeat a refused login: cameras lock the account after a few tries.
-                        log(&format!("video {}: login refused", cam.host));
-                        return set(State::Refused);
+                    // Never repeat a refused login: cameras lock the account after a few tries.
+                    Err(e @ (Fail::Login(_) | Fail::Changed(_))) => {
+                        log(&format!("video {}: {e}", src.cam.host));
+                        return set(State::Refused(if matches!(e, Fail::Login(_)) { "login" } else { "changed" }));
                     }
+                    Ok(()) if src.old.is_some() && any => return set(State::Ended),
                     Err(e) => e.to_string(),
                     Ok(()) => "The video stopped.".into(),
                 };
-                log(&format!("video {}: {why}", cam.host));
+                log(&format!("video {}: {why}", src.cam.host));
+                if src.old.is_some() {
+                    return set(State::Failed(if why == "The video stopped." { "There is no video at this time.".into() } else { why }));
+                }
                 set(State::Waiting(format!("{why} Trying again...")));
                 if began.elapsed() > Duration::from_secs(30) {
                     wait = 2;
@@ -138,6 +179,11 @@ impl Player {
     pub fn state(&self) -> State {
         self.shared.state.lock().unwrap().clone()
     }
+
+    /// How long this has been playing.
+    pub fn played(&self) -> f32 {
+        self.shared.began.lock().unwrap().map(|b| b.elapsed().as_secs_f32()).unwrap_or(0.0)
+    }
 }
 
 impl Drop for Player {
@@ -146,10 +192,10 @@ impl Drop for Player {
     }
 }
 
-fn play(cam: &Camera, profile: &str, (w, h): (u32, u32), stop: &Flag, mut show: impl FnMut(ColorImage)) -> Result<(), Fail> {
-    let url = relay(dial(cam, profile)?, stop.clone())?;
+fn play(src: &Source, (w, h): (u32, u32), stop: &Flag, mut show: impl FnMut(ColorImage)) -> Result<(), Fail> {
+    let url = relay(src.dial()?, stop.clone())?;
     let scale = format!("scale={w}:{h}:flags=bilinear");
-    let mut ff = start(&url, "video", &["-map", "0:v:0", "-an", "-sn", "-vf", &scale, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], Stdio::piped())
+    let mut ff = start(&url, "video", src.pace(), &["-map", "0:v:0", "-an", "-sn", "-vf", &scale, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], Stdio::piped())
         .map_err(|_| Fail::Other("ffmpeg.exe is missing from the app folder.".into()))?;
     let mut out = ff.stdout.take().expect("piped");
     let mut raw = vec![0u8; (w * h * 4) as usize];
@@ -159,6 +205,118 @@ fn play(cam: &Camera, profile: &str, (w, h): (u32, u32), stop: &Flag, mut show: 
     let _ = ff.kill();
     let _ = ff.wait();
     Ok(())
+}
+
+/// The sound of one camera, over a connection of its own. That way sound can never hold up the picture.
+pub struct Sound {
+    stop: Flag,
+    /// It ended by itself: this camera has no sound, or this PC has no speakers.
+    pub silent: Flag,
+}
+
+/// 40 milliseconds: 16000 samples a second, 2 bytes each.
+const PIECE: usize = 1280;
+
+impl Sound {
+    pub fn start(src: Source, ctx: Context) -> Sound {
+        let s = Sound { stop: Default::default(), silent: Default::default() };
+        let (stop, silent) = (s.stop.clone(), s.silent.clone());
+        std::thread::spawn(move || {
+            let r = src.dial().and_then(|d| Ok(relay(d, stop.clone())?)).and_then(|url| {
+                let mut ff = start(&url, "audio", src.pace(), &["-map", "0:a:0", "-vn", "-sn", "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"], Stdio::piped())?;
+                let (mut out, mut piece) = (ff.stdout.take().expect("piped"), [0u8; PIECE]);
+                let speaker = Speaker::open();
+                while let (Some(s), false) = (&speaker, stop.load(Relaxed)) {
+                    if out.read_exact(&mut piece).is_err() {
+                        break;
+                    }
+                    s.play(&piece, src.old.is_some());
+                }
+                let _ = ff.kill();
+                let _ = ff.wait();
+                Ok(())
+            });
+            if let Err(e) = r {
+                log(&format!("sound: {e}"));
+            }
+            if !stop.load(Relaxed) {
+                silent.store(true, Relaxed);
+                ctx.request_repaint();
+            }
+        });
+        s
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+/// Windows' own simple way to play sound.
+struct Speaker {
+    h: HWAVEOUT,
+    /// Twelve pieces: half a second at most, so that sound stays close to the picture.
+    queue: Vec<Box<UnsafeCell<(WAVEHDR, [u8; PIECE])>>>,
+    next: Cell<usize>,
+}
+
+impl Speaker {
+    fn open() -> Option<Speaker> {
+        let f = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: 16000, nAvgBytesPerSec: 32000, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+        let mut h: HWAVEOUT = std::ptr::null_mut();
+        if unsafe { waveOutOpen(&mut h, WAVE_MAPPER, &f, 0, 0, CALLBACK_NULL) } != 0 {
+            return None;
+        }
+        let size = std::mem::size_of::<WAVEHDR>() as u32;
+        let queue: Vec<_> = (0..12).map(|_| Box::new(UnsafeCell::new((unsafe { std::mem::zeroed::<WAVEHDR>() }, [0u8; PIECE])))).collect();
+        for b in &queue {
+            // The boxes stay where they are until `drop` has taken them back from Windows.
+            unsafe {
+                let b = &mut *b.get();
+                (b.0.lpData, b.0.dwBufferLength) = (b.1.as_mut_ptr(), PIECE as u32);
+                waveOutPrepareHeader(h, &mut b.0, size);
+            }
+        }
+        Some(Speaker { h, queue, next: Cell::new(0) })
+    }
+
+    /// `wait`: old video must not lose anything. Live sound that comes too late is left out instead.
+    fn play(&self, piece: &[u8; PIECE], wait: bool) {
+        let b = self.queue[self.next.get()].get();
+        unsafe {
+            // Windows changes this from its own thread.
+            let busy = || std::ptr::read_volatile(&raw const (*b).0.dwFlags) & WHDR_INQUEUE != 0;
+            for _ in 0..200 {
+                if !busy() {
+                    break;
+                }
+                if !wait {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if busy() {
+                return;
+            }
+            (*b).1.copy_from_slice(piece);
+            waveOutWrite(self.h, &raw mut (*b).0, std::mem::size_of::<WAVEHDR>() as u32);
+        }
+        self.next.set((self.next.get() + 1) % self.queue.len());
+    }
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        unsafe {
+            waveOutReset(self.h);
+            for b in &self.queue {
+                waveOutUnprepareHeader(self.h, &raw mut (*b.get()).0, std::mem::size_of::<WAVEHDR>() as u32);
+            }
+            waveOutClose(self.h);
+        }
+    }
 }
 
 /// Saves the camera's own full-quality video, with sound, without converting it.
@@ -174,7 +332,7 @@ impl Recorder {
         std::thread::spawn(move || {
             let name = file.to_string_lossy().to_string();
             let r = dial(&cam, &profile).and_then(|d| Ok(relay(d, st)?)).and_then(|url| {
-                let mut ff = start(&url, "video+audio", &["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "matroska", "-y", &name], Stdio::null())?;
+                let mut ff = start(&url, "video+audio", &[], &["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "matroska", "-y", &name], Stdio::null())?;
                 // When the relay closes, FFmpeg sees the end of the stream and finishes the file.
                 let mut late = 0;
                 while ff.try_wait()?.is_none() && late < 50 {
@@ -208,7 +366,7 @@ impl Drop for Recorder {
 pub fn photo(cam: &Camera, profile: &str, file: &Path) -> Result<(), Fail> {
     let stop: Flag = Default::default();
     let url = relay(dial(cam, profile)?, stop.clone())?;
-    let mut ff = start(&url, "video", &["-map", "0:v:0", "-frames:v", "1", "-q:v", "2", "-update", "1", "-y", &file.to_string_lossy()], Stdio::null())?;
+    let mut ff = start(&url, "video", &[], &["-map", "0:v:0", "-frames:v", "1", "-q:v", "2", "-update", "1", "-y", &file.to_string_lossy()], Stdio::null())?;
     let end = Instant::now() + Duration::from_secs(15);
     while ff.try_wait()?.is_none() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
@@ -242,7 +400,7 @@ mod tests {
             return;
         }
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // accepts, but never answers
-        let child = start(&format!("rtsp://{}/x", silent.local_addr().unwrap()), "video", &["-f", "null", "-"], Stdio::null()).unwrap();
+        let child = start(&format!("rtsp://{}/x", silent.local_addr().unwrap()), "video", &[], &["-f", "null", "-"], Stdio::null()).unwrap();
         println!("helper {}", child.id());
         std::thread::sleep(Duration::from_secs(1));
         std::process::exit(0);
