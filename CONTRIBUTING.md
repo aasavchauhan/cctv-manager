@@ -63,6 +63,10 @@ Live video and settings use ONVIF and need nothing special. Old recordings, fami
 - Teach the pretend recorder in `tests/sim/fake_camera.py` to answer like the new brand, and add a test.
 - Then update the table in `README.md`, `docs/index.html` and `Brands.kt`.
 
+## Send a change
+
+`main` is protected. Fork the project, make a branch, and open a pull request. The checks build both apps and run all tests by themselves; when they are green, the change can go in. For something big, open an issue first, so nobody does the same work twice.
+
 ## Rules that must stay
 
 - **Never repeat a refused login by itself.** Cameras lock the account after a few wrong tries.

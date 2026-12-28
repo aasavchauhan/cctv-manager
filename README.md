@@ -63,7 +63,7 @@ The app uses [ONVIF](https://www.onvif.org), a standard that most IP cameras sha
 | **Prama, Godrej, Honeywell, Uniview, Zebronics, Secureye, others** | if the box or manual says ONVIF | not yet | Switch on ONVIF if it is off |
 | Ring, Nest, most Xiaomi and battery cameras | no | no | They only work with their maker's app |
 
-**What has been tried so far:** finding, live video and settings with CP PLUS cameras (CP-UNC-TA21L3B, CP-UNC-TA41L3B) and a CP-UNR-104F1 recorder. Everything else in this table comes from the makers' documents and still needs someone to try it.
+**What has been tried so far:** finding, signing in and live video with CP PLUS cameras (CP-UNC-TA21L3B, CP-UNC-TA41L3B) and a CP-UNR-104F1 recorder. Everything else in this table comes from the makers' documents and still needs someone to try it.
 
 **Did yours work?** [Tell us](../../issues/new?template=camera.yml). It takes a minute and helps the next person.
 
