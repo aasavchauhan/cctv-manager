@@ -350,6 +350,23 @@ pub fn is_open(host: &str, port: u16, ms: u64) -> bool {
         .is_some_and(|a| TcpStream::connect_timeout(&a, Duration::from_millis(ms)).is_ok())
 }
 
+/// Does the device answer on any of these ports? A weak Wi-Fi loses a question now and then, so each port is asked three times
+/// before the device counts as gone. The first answer ends the wait.
+pub fn answers(host: &str, ports: &[u16]) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (round, port) in (0..3u64).flat_map(|r| ports.iter().map(move |p| (r, *p))) {
+        let (tx, host) = (tx.clone(), host.to_string());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(round * 1100));
+            if is_open(&host, port, 2500) {
+                let _ = tx.send(());
+            }
+        });
+    }
+    drop(tx);
+    rx.recv().is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +387,18 @@ mod tests {
         assert_eq!(field(q, "algorithm").unwrap(), "MD5");
         assert_eq!(field(q, "opaque").unwrap(), "");
         assert_eq!(field("Digest realm=\"a, b=c\", nonce=xyz", "nonce").unwrap(), "xyz");
+    }
+
+    #[test]
+    fn a_device_that_answers_late_is_not_gone() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        assert!(!answers("127.0.0.1", &[free]));
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            let l = std::net::TcpListener::bind(("127.0.0.1", free)).unwrap();
+            let _ = l.accept();
+        });
+        assert!(answers("127.0.0.1", &[free]));
+        late.join().unwrap();
     }
 }

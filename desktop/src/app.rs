@@ -109,6 +109,8 @@ pub struct App {
     pub wifi: String,
     adapters: Vec<(Ipv4Addr, Ipv4Addr)>,
     checked: Instant,
+    /// Asking the missing devices again.
+    pub retrying: bool,
     notes: Vec<(String, bool, Instant)>,
     pub dialog: Option<Dialog>,
     fresh_dialog: bool,
@@ -133,7 +135,7 @@ impl App {
         let data = Data::load();
         let mut a = App {
             ctx: ctx.clone(), tx, rx, devs: vec![], next_id: 1, page: Page::Home, searching: false, searched: false, wifi: String::new(),
-            adapters: vec![], checked: Instant::now(), notes: vec![], dialog: None, fresh_dialog: false, live: Live::default(), setup: Setup::default(), full: false, data,
+            adapters: vec![], checked: Instant::now(), retrying: false, notes: vec![], dialog: None, fresh_dialog: false, live: Live::default(), setup: Setup::default(), full: false, data,
             old: Old::default(), family: People::default(), stills: Stills::default(), still_busy: false, shown: (Page::Home, Instant::now()), looked: Instant::now(),
             #[cfg(feature = "selftest")]
             test: Default::default(),
@@ -253,6 +255,31 @@ impl App {
         }
         (self.searching, self.searched, self.wifi, self.adapters) = (false, true, wifi, adapters);
         self.save();
+    }
+
+    /// Asks the missing devices again. `asked`: the user pressed the button, so say how it went.
+    pub fn retry(&mut self, asked: bool) {
+        let lost: Vec<_> = self.devs.iter().filter(|d| !d.s.user.is_empty() && (d.status == Status::Offline || asked && matches!(d.status, Status::Trouble(_))))
+            .map(|d| (d.id, d.s.ip.clone(), d.s.mac.clone())).collect();
+        if self.retrying || self.searching || lost.is_empty() {
+            return;
+        }
+        self.retrying = true;
+        let names: Vec<String> = lost.iter().filter_map(|l| self.dev(l.0)).map(|d| d.title().to_string()).collect();
+        self.bg(move || find::answering(lost), move |a, up| {
+            a.retrying = false;
+            if asked && up.is_empty() {
+                a.note(format!("Still no answer from {}. Check the power and the cable.", names.join(", ")), true);
+            }
+            for id in up {
+                let Some(d) = a.dev_mut(id).filter(|d| matches!(d.status, Status::Offline | Status::Trouble(_))) else { continue };
+                (d.near, d.status) = (find::nearby(&d.s.ip), Status::Found);
+                let (user, pass) = (d.s.user.clone(), unprotect(&d.s.secret));
+                if !pass.is_empty() {
+                    a.sign_in(id, user, pass, true, false);
+                }
+            }
+        });
     }
 
     // ---- signing in -----------------------------------------------------
@@ -679,12 +706,13 @@ impl App {
         });
     }
 
-    /// Search again when this PC joins another network.
+    /// Every few seconds: ask the missing devices again, and search when this PC joins another network.
     fn watch_network(&mut self) {
         if self.searching || self.checked.elapsed() < Duration::from_secs(10) {
             return self.ctx.request_repaint_after(Duration::from_secs(10));
         }
         self.checked = Instant::now();
+        self.retry(false);
         self.bg(find::adapters, |a, now| {
             if now != a.adapters && !a.searching {
                 a.search(false);

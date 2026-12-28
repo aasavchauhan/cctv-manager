@@ -143,6 +143,8 @@ impl App {
         let ready = shown.iter().filter(|s| self.dev(s.0 .0).is_some_and(|d| d.status == Status::Ready)).count();
         let trouble = self.devs.iter().find(|d| matches!(d.status, Status::Refused | Status::Changed)).map(|d| (d.id, d.title().to_string(), d.status == Status::Changed));
         let away = self.away();
+        let mut lost: Vec<String> = shown.iter().filter_map(|s| self.dev(s.0 .0)).filter(|d| self.searched && matches!(d.status, Status::Offline | Status::Trouble(_))).map(|d| d.title().to_string()).collect();
+        lost.dedup();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
@@ -157,15 +159,28 @@ impl App {
                     None if ready == shown.len() => if ready == 1 { "Your camera is ready".into() } else { format!("All {ready} cameras are ready") },
                     None => format!("{ready} of {} cameras are ready", shown.len()),
                 }).size(17.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| match trouble {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !lost.is_empty() {
+                        let b = if away.is_some() { primary("Try again") } else { egui::Button::new("Try again") };
+                        if ui.add_enabled(!self.retrying, b.min_size(egui::vec2(110.0, 38.0))).clicked() {
+                            self.retry(true);
+                        }
+                        if self.retrying {
+                            ui.spinner();
+                        }
+                    }
+                    match trouble {
                     Some((id, ..)) if ui.add(primary("Look into it").min_size(egui::vec2(130.0, 38.0))).clicked() => self.open_trouble(id),
                     None if ui.add_enabled(ready > 0, primary("Watch live").min_size(egui::vec2(130.0, 38.0))).clicked() => self.page = Page::Live,
                     _ => {}
+                    }
                 });
             }));
             ui.add_space(12.0);
             if let Some(t) = &away {
                 banner(ui, t);
+            } else if !lost.is_empty() {
+                banner(ui, &format!("Not answering: {}. Check the power and the cable. The app keeps trying by itself.", lost.join(", ")));
             }
             let w = ui.available_width();
             let cols = if shown.len() == 1 { 1 } else if w > 1050.0 { 4 } else if w > 640.0 { 3 } else { 2 }.min(shown.len().max(1));
@@ -195,16 +210,18 @@ impl App {
         });
     }
 
-    /// What the live view shows, also for devices that are out of reach right now.
+    /// What the live view shows, and also the devices that are missing right now, so that nobody overlooks one.
     fn home_sources(&self) -> Vec<((u64, usize), String)> {
-        let ready: Vec<_> = self.sources().into_iter().filter(|s| s.2).map(|s| (s.0, s.1)).collect();
-        if !ready.is_empty() {
-            return ready;
-        }
+        let live = self.sources();
+        let cameras = self.devs.iter().any(|d| !d.s.user.is_empty() && !d.recorder());
         self.devs.iter().filter(|d| !d.s.user.is_empty()).flat_map(|d| {
+            if d.status == Status::Ready {
+                return live.iter().filter(|s| s.0 .0 == d.id && s.2).map(|s| (s.0, s.1.clone())).collect::<Vec<_>>();
+            }
             let n = d.s.titles.len().max(1);
-            (0..n).map(move |i| ((d.id, i), if n < 2 { d.title().to_string() } else { d.channel_name(i) }))
-        }).filter(|(s, _)| self.dev(s.0).is_some_and(|d| still_file(d, s.1).exists())).collect()
+            (0..n).filter(|i| self.data.shown.get(&format!("{}/{i}", d.key())).copied().unwrap_or(!(d.recorder() && cameras)))
+                .map(|i| ((d.id, i), if n < 2 { d.title().to_string() } else { d.channel_name(i) })).collect()
+        }).collect()
     }
 
     fn still_card(&mut self, ui: &mut Ui, s: (u64, usize), name: &str, w: f32) -> bool {
@@ -228,8 +245,9 @@ impl App {
         }
         let y = area.bottom() - 23.0;
         p.circle_filled(egui::pos2(area.left() + 18.0, y), 4.5, if d.status == Status::Ready { good() } else { dim() });
-        let age = pic.map(|x| since(x.1)).unwrap_or_default();
-        let right = p.text(egui::pos2(area.right() - 14.0, y), Align2::RIGHT_CENTER, age, FontId::proportional(12.5), dim());
+        let lost = self.searched && matches!(d.status, Status::Offline | Status::Trouble(_)) && self.away().is_none();
+        let age = if lost { "Not answering".into() } else { pic.map(|x| since(x.1)).unwrap_or_default() };
+        let right = p.text(egui::pos2(area.right() - 14.0, y), Align2::RIGHT_CENTER, age, FontId::proportional(12.5), if lost { bad() } else { dim() });
         let clip = Rect::from_min_max(egui::pos2(area.left(), y - 14.0), egui::pos2(right.left() - 8.0, y + 14.0));
         ui.painter().with_clip_rect(clip.intersect(ui.clip_rect())).text(egui::pos2(area.left() + 32.0, y), Align2::LEFT_CENTER, name, FontId::proportional(15.0), ink());
         r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()

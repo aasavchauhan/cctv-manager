@@ -107,6 +107,9 @@ object Model {
     private val trust = ConcurrentHashMap<String, String>()
     val found = mutableStateListOf<Found>()
     var searching by mutableStateOf(false)
+    /** The user asked to look for a missing camera again. */
+    var retrying by mutableStateOf(false)
+        private set
     /** Goes up each time the phone changes networks. */
     var network by mutableIntStateOf(0)
     /** On Wi-Fi or a cable, and with a VPN on. */
@@ -382,6 +385,25 @@ object Model {
         r.objects().forEachIndexed { i, o ->
             up[all[i].id] = o.getBoolean("up")
             near[all[i].id] = o.getBoolean("near")
+        }
+    }
+
+    /** Asks the missing cameras again, right now, and says how it went. */
+    fun retry() {
+        if (retrying) return
+        retrying = true
+        scope.launch {
+            try {
+                val seen = launch { delay(800) } // long enough to notice that something happens
+                check()
+                seen.join()
+                val lost = devices.filter { up[it.id] == false }
+                message = when {
+                    lost.isEmpty() -> "Everything answers again"
+                    lost.size == 1 -> "${lost[0].name} still does not answer. Check its power and its cable."
+                    else -> "${lost.size} devices still do not answer. Check the Wi-Fi and their power."
+                }
+            } finally { retrying = false }
         }
     }
 

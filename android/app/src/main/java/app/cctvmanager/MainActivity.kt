@@ -25,11 +25,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -56,6 +57,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,9 +127,10 @@ fun Main() {
 
     // Keep an eye on which cameras answer, only while the app is open.
     LaunchedEffect(Model.network, Model.devices.size) {
-        life.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { Model.check(); delay(15_000) } }
+        life.repeatOnLifecycle(Lifecycle.State.STARTED) { while (true) { Model.check(); delay(if (Model.devices.any { Model.up[it.id] == false }) 5_000 else 15_000) } }
     }
-    LaunchedEffect(Model.message) { Model.message?.let { Model.message = null; snack.showSnackbar(it) } }
+    // Not keyed by the message: clearing it would then stop the effect that is showing it.
+    LaunchedEffect(Unit) { snapshotFlow { Model.message }.filterNotNull().collectLatest { Model.message = null; snack.showSnackbar(it) } }
 
     // The last camera was removed: start again from the beginning.
     LaunchedEffect(Model.devices.isEmpty()) { if (Model.devices.isEmpty() && !helpFromStart) { welcome = true; page = null; tab = 0 } }

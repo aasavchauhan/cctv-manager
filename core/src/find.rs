@@ -1,5 +1,5 @@
 //! Finds cameras and recorders on the networks this PC is connected to.
-use crate::net::is_open;
+use crate::net::{answers, is_open};
 use crate::xml::El;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::BTreeMap;
@@ -228,7 +228,7 @@ pub fn answering(list: Vec<(u64, String, String)>) -> Vec<u64> {
     all_at_once(list, 16, |(id, ip, mac)| {
         // "192.168.1.9:8443" stands for a device on an unusual port.
         let (ip, port) = ip.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), Some(p.parse::<u16>().ok()?)))).unwrap_or((ip.clone(), None));
-        let up = match port { Some(p) => is_open(&ip, p, 2500), None => is_open(&ip, 554, 2500) || is_open(&ip, 443, 2500) };
+        let up = match port { Some(p) => answers(&ip, &[p]), None => answers(&ip, &[554, 443]) };
         let same = || mac.is_empty() || !nearby(&ip) || Some(mac_of(&ip)).filter(|m| !m.is_empty()).is_none_or(|m| m == mac);
         (up && same()).then_some(id)
     }).into_iter().flatten().collect()

@@ -79,6 +79,7 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
     val checking = Model.devices.any { Model.up[it.id] == null }
     val away = Model.devices.isNotEmpty() && Model.devices.all { Model.up[it.id] == false }
     val refused = Model.devices.firstOrNull { Model.refused[it.id] != null }
+    val lost = if (away) emptyList() else Model.devices.filter { it.live && Model.up[it.id] == false && it != refused }
     var signIn by remember { mutableStateOf<Device?>(null) }
     signIn?.let { d -> SignIn(d.ip, d.xaddr, d.model, emptyList(), d) { signIn = null } }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -103,14 +104,16 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
                             }, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.titleMedium)
                     }
                     if (refused != null) Big(if (Model.refused[refused.id] == "changed") "Look into it" else "Sign in", Modifier.fillMaxWidth()) { signIn = refused }
-                    if (refused == null || ready > 0) Big("Watch live", Modifier.fillMaxWidth(), quiet = refused != null, onClick = onLive)
+                    if (lost.isNotEmpty()) Text("Not answering: ${lost.joinToString { it.name }}", color = Soft, style = MaterialTheme.typography.bodyMedium)
+                    if (if (refused == null) !away else ready > 0) Big("Watch live", Modifier.fillMaxWidth(), quiet = refused != null, onClick = onLive)
+                    if (away || lost.isNotEmpty()) Big(if (Model.retrying) "Trying again" else "Try again", Modifier.fillMaxWidth(), busy = Model.retrying, quiet = !away) { Model.retry() }
                 }
                 if (away) Trouble(onHelp = onHelp)
                 val wide = LocalConfiguration.current.screenWidthDp >= 600
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     shown.chunked(if (shown.size == 1) 1 else if (wide) 4 else 2).forEach { row ->
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            row.forEach { (d, c) -> Still(d, c, now, Modifier.weight(1f)) { onWatch(d, c) } }
+                            row.forEach { (d, c) -> Still(d, c, now, d in lost, Modifier.weight(1f)) { onWatch(d, c) } }
                             if (shown.size > 1) repeat((if (wide) 4 else 2) - row.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
@@ -129,7 +132,7 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
 
 /** The last picture of one camera, and how old it is. */
 @Composable
-private fun Still(d: Device, channel: Int, now: Long, modifier: Modifier, onClick: () -> Unit) {
+private fun Still(d: Device, channel: Int, now: Long, lost: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val key = "${d.id}-$channel"
     val touch = remember { MutableInteractionSource() }
     LaunchedEffect(key) { Model.thumb(key) }
@@ -143,7 +146,7 @@ private fun Still(d: Device, channel: Int, now: Long, modifier: Modifier, onClic
         }
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Text(d.title(channel), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(Model.thumbTimes[key]?.let { since(it, now) } ?: "Tap to watch", color = Soft, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            Text(if (lost) "Not answering" else Model.thumbTimes[key]?.let { since(it, now) } ?: "Tap to watch", color = if (lost) Bad else Soft, style = MaterialTheme.typography.labelMedium, maxLines = 1)
         }
     }
 }
