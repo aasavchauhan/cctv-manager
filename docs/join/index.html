@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>You're invited - CCTV Manager</title>
+<link rel="icon" href="../icon.png">
+<style>
+:root { color-scheme: light dark; --back: #f5f4f1; --card: #fff; --line: #d5d2ca; --ink: #1a1c1f; --soft: #596069; --amber: #f5b83d }
+@media (prefers-color-scheme: dark) { :root { --back: #0f1113; --card: #191c20; --line: #30353b; --ink: #edeff1; --soft: #a3abb4 } }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; background: var(--back); color: var(--ink); font: 17px/1.5 system-ui, Roboto, sans-serif; display: grid; place-items: center }
+main { width: 100%; max-width: 440px; padding: 28px 24px }
+h1 { font-size: 34px; line-height: 1.12; letter-spacing: -.02em; margin: 20px 0 10px } p, li { color: var(--soft) } p { margin: 0 0 18px } ol { padding-left: 22px; margin: 0 0 22px } li { margin: 6px 0 } b { color: var(--ink) }
+a { display: block; text-align: center; font-weight: 600; text-decoration: none; padding: 15px; border-radius: 14px; margin: 10px 0; background: var(--amber); color: #221700 }
+a.quiet { background: var(--card); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line) } a:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px }
+[hidden] { display: none }
+</style>
+</head>
+<body>
+<main>
+  <img src="../icon.png" width="64" height="64" alt="">
+  <div id="good" hidden>
+    <h1>You're invited to watch</h1>
+    <p>Someone shared their cameras with you.</p>
+    <ol>
+      <li><b>Install the app</b> if you do not have it yet.</li>
+      <li>Come back to this page and tap <b>Open my invite</b>.</li>
+      <li>Type the <b>6-digit code</b> you were told.</li>
+    </ol>
+    <a id="open" href="#">Open my invite</a>
+    <a class="quiet" href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager.apk">Install the app</a>
+    <p id="other" hidden>Invites work on Android phones. Please open this link there.</p>
+  </div>
+  <div id="bad" hidden><h1>This link is not complete</h1><p>Copy the whole link from the message, or ask for the invite again.</p></div>
+  <noscript><h1>You're invited to watch</h1><p>Copy this link. In the app, tap "I have an invite" and paste it.</p></noscript>
+</main>
+<script>
+// Everything after # stays on this device. This page loads nothing else and sends nothing.
+var d = (location.hash.match(/^#([A-Za-z0-9_-]{20,})$/) || [])[1], android = /Android/i.test(navigator.userAgent);
+document.getElementById(d ? 'good' : 'bad').hidden = false;
+if (d) {
+  document.getElementById('open').href = 'intent://join?d=' + d + '#Intent;scheme=cctvmanager;package=app.cctvmanager;end';
+  document.getElementById('open').hidden = !android;
+  document.getElementById('other').hidden = android;
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+name: My camera
+description: Tell others how your camera or recorder works with this app
+title: "Camera: "
+labels: [camera]
+body:
+  - type: input
+    id: model
+    attributes: { label: Brand and model }
+    validations: { required: true }
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works?
+      options:
+        - label: Found by itself
+        - label: Live view
+        - label: Photo and recording
+        - label: Changing picture settings
+        - label: Changing video quality
+        - label: Old recordings (recorders)
+        - label: Inviting someone (recorders)
+  - type: textarea
+    id: notes
+    attributes: { label: Anything else? }

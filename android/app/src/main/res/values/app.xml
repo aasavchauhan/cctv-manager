@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CCTV Manager</string>
+    <color name="amber">#F5B83D</color>
+    <color name="back">#F5F4F1</color>
+    <style name="App" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/back</item>
+    </style>
+</resources>

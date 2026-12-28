@@ -1,0 +1,21 @@
+name: Something does not work
+description: Tell us what went wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: What happened?, description: What did you do, what did you expect, and what happened instead? }
+    validations: { required: true }
+  - type: dropdown
+    id: app
+    attributes: { label: Which app?, options: [Android, Windows] }
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes: { label: App version and phone or Windows version, placeholder: "1.0, Android 15" }
+  - type: input
+    id: camera
+    attributes: { label: Camera or recorder model }
+  - type: textarea
+    id: log
+    attributes: { label: Problem report, description: "Android: Cameras page, Share problem report. Windows: %APPDATA%\\CctvManager\\log.txt. Read it first and remove anything private.", render: text }

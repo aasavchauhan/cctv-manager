@@ -1,0 +1,177 @@
+//! Runs the phone's bridge against the pretend cameras, the same way the Android app calls it.
+use camcore_android::{answer, next};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+
+struct Sim(Child);
+impl Drop for Sim {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn sim(port: u16, video: &str, extra: &[&str]) -> Sim {
+    let d = std::env::var("SIM_DIR").expect("SIM_DIR");
+    let mut c = Command::new("python").arg("../tests/sim/fake_camera.py").args([format!("{d}/cert.pem"), format!("{d}/key.pem"), format!("{d}/{video}")])
+        .args(["--http", &port.to_string(), "--rtsp", &(port + 1).to_string()]).args(extra).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = BufReader::new(c.stdout.take().unwrap());
+    let mut l = String::new();
+    while !l.contains("ready") {
+        assert!(out.read_line(&mut l).unwrap() > 0, "the pretend camera did not start");
+    }
+    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(drop));
+    Sim(c)
+}
+
+fn ask(op: &str, a: Value) -> Value {
+    let v: Value = serde_json::from_str(&answer(op, &a.to_string())).unwrap();
+    assert!(v.get("ok").is_some(), "{op}: {v}");
+    v["ok"].clone()
+}
+
+fn open(port: u16) -> Value {
+    ask("connect", json!({"ip": "127.0.0.1", "xaddr": format!("https://127.0.0.1:{port}/onvif/device_service"), "user": "admin", "pass": "p@ss w/rd#1"}))
+}
+
+/// Play for a while, then let FFmpeg judge the result.
+fn check_video(s: &Value, format: &str, want: u32) {
+    let id = s["stream"].as_i64().unwrap();
+    let (mut buf, mut meta, mut raw, mut times, mut sound) = (vec![0u8; 2 << 20], [0i64; 3], vec![], vec![], 0);
+    raw.extend(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s["video"]["setup"].as_str().unwrap()).unwrap());
+    while times.len() < want as usize {
+        let n = next(id, &mut buf, &mut meta);
+        assert!(n > 0, "the stream ended after {} pictures", times.len());
+        if meta[1] == 1 {
+            assert!(!times.is_empty() || meta[2] == 1, "starts with a key picture");
+            times.push(meta[0]);
+            raw.extend(&buf[..n as usize]);
+        } else {
+            sound += 1;
+        }
+    }
+    ask("stop", json!({ "stream": id }));
+    assert_eq!(next(id, &mut buf, &mut meta), -1);
+    assert!(times.windows(2).all(|w| w[1] > w[0]));
+    let step = (times[times.len() - 1] - times[0]) / (times.len() as i64 - 1);
+    assert!((66_000..67_500).contains(&step), "15 pictures a second, got one every {step} us");
+    assert_eq!(sound > 0, !s["sound"].is_null());
+    let mut c = Command::new(std::env::var("CAMMAN_FFMPEG").unwrap()).args(["-hide_banner", "-v", "error", "-stats", "-f", format, "-i", "pipe:0", "-f", "null", "-"]).stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(&raw).unwrap();
+    let t = String::from_utf8_lossy(&c.wait_with_output().unwrap().stderr).to_string();
+    assert!(t.contains(&format!("frame={want:5}")) || t.contains(&format!("frame= {want:4}")), "{t}");
+    assert!(!t.to_lowercase().contains("error"), "{t}");
+}
+
+#[test]
+#[ignore]
+fn camera_like_the_users_h265_encrypted_with_sound() {
+    let _s = sim(18200, "cam.h265", &[]);
+    let c = open(18200);
+    assert_eq!((c["recorder"].as_bool(), c["near"].as_bool()), (Some(false), Some(true)));
+    let st = &c["channels"][0]["streams"];
+    let s = ask("play", json!({"cam": c["cam"], "profile": st[0]["profile"], "sound": true}));
+    assert_eq!((s["video"]["mime"].as_str(), s["sound"]["mime"].as_str()), (Some("video/hevc"), Some("audio/g711-alaw")));
+    check_video(&s, "hevc", 45);
+    let s = ask("play", json!({"cam": c["cam"], "profile": st[1]["profile"]}));
+    check_video(&s, "hevc", 30);
+}
+
+#[test]
+#[ignore]
+fn settings_through_the_bridge() {
+    let _s = sim(18210, "cam.h264", &[]);
+    let c = open(18210);
+    let (cam, src) = (c["cam"].clone(), c["channels"][0]["source"].clone());
+    let p = || ask("picture", json!({"cam": cam, "source": src}));
+    assert_eq!(p()["Brightness"], json!({"min": 0.0, "max": 100.0, "value": 50.0}));
+    ask("set_picture", json!({"cam": cam, "source": src, "set": {"Brightness": 61, "IrCutFilter": "OFF", "WideDynamicRange": {"on": true, "level": 33}}}));
+    let q = p();
+    assert_eq!((q["Brightness"]["value"].as_f64(), q["IrCutFilter"]["value"].as_str(), q["Contrast"]["value"].as_f64()), (Some(61.0), Some("OFF"), Some(50.0)));
+    assert_eq!((q["WideDynamicRange"]["on"].as_bool(), q["WideDynamicRange"]["level"]["value"].as_f64()), (Some(true), Some(33.0)));
+
+    let e = c["channels"][0]["streams"][1]["encoder"].clone();
+    ask("set_encoder", json!({"cam": cam, "id": e, "codec": "H265", "w": 640, "h": 360, "fps": 10, "rate": 700}));
+    let v = ask("encoder", json!({"cam": cam, "id": e}));
+    assert_eq!((v["codec"].as_str(), v["w"].as_f64(), v["fps"].as_f64(), v["rate"].as_f64()), (Some("H265"), Some(640.0), Some(10.0), Some(700.0)));
+
+    let vsc = c["channels"][0]["vsc"].clone();
+    ask("set_text", json!({"cam": cam, "vsc": vsc, "index": 0, "text": "Shop <1>"}));
+    let n = ask("network", json!({"cam": cam}));
+    let bad: Value = serde_json::from_str(&answer("set_network", &json!({"cam": cam, "dhcp": false, "ip": "192.168.0.300", "mask": n["mask"], "gateway": n["gateway"], "dns": []}).to_string())).unwrap();
+    assert!(bad["error"].as_str().unwrap().contains("four numbers"));
+    assert!(ask("clock", json!({"cam": cam}))["gap"].as_i64().unwrap() < -700);
+    ask("set_clock", json!({"cam": cam, "auto": false}));
+    assert!(ask("clock", json!({"cam": cam}))["gap"].as_i64().unwrap().abs() <= 2);
+    ask("restart", json!({"cam": cam}));
+    let no: Value = serde_json::from_str(&answer("recordings", &json!({"cam": cam, "channel": 1, "day": "2026-12-28"}).to_string())).unwrap();
+    assert_eq!(no["kind"], "unsupported", "a camera has no recordings");
+}
+
+#[test]
+#[ignore]
+fn recorder_lists_old_video() {
+    let _s = sim(18220, "cam.h264", &["--plain", "--channels", "4", "--model", "CP-UNR-104F1"]);
+    let c = open(18220);
+    assert_eq!((c["recorder"].as_bool(), c["channels"].as_array().unwrap().len()), (Some(true), 4));
+    assert_eq!(ask("names", json!({"cam": c["cam"]})), json!(["Gate", "Shop", "Back yard", "Stairs"]));
+    let old = ask("play", json!({"cam": c["cam"], "profile": c["channels"][1]["streams"][0]["profile"], "channel": 2, "from": "2026-12-28 03:10:00"}));
+    check_video(&old, "h264", 30);
+    let r = ask("recordings", json!({"cam": c["cam"], "channel": 2, "day": "2026-12-28"}));
+    assert_eq!(r.as_array().unwrap().len(), 6);
+    assert_eq!(r[1], json!({"start": "2026-12-28 03:10:00", "end": "2026-12-28 03:14:30", "motion": true}));
+}
+
+#[test]
+#[ignore]
+fn a_wrong_password_says_login() {
+    let _s = sim(18230, "cam.h264", &[]);
+    let v: Value = serde_json::from_str(&answer("connect", &json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18230/onvif/device_service", "user": "admin", "pass": "x"}).to_string())).unwrap();
+    assert_eq!(v["kind"], "login");
+}
+
+#[test]
+#[ignore]
+fn family_can_join_watch_and_be_removed() {
+    let _s = sim(18240, "cam.h264", &["--channels", "4", "--model", "CP-UNR-104F1"]);
+    let c = open(18240);
+    let cam = c["cam"].clone();
+    let people = || ask("members", json!({"cam": cam}));
+    assert_eq!(people().as_array().unwrap().len(), 1);
+    let door = ask("invite", json!({"cam": cam, "user": "cm_mom7", "pass": "Abcd-1234-efgh", "memo": "Mom & Dad é", "profile": c["channels"][0]["streams"][0]["profile"]}));
+    assert_eq!(door, json!({"port": 18240, "tls": true, "rtsp": 18241}));
+
+    let path = "path:18241:/cam/realmonitor?channel=2&subtype=1";
+    let mut login = json!({"ip": "127.0.0.1", "port": 18240, "tls": true, "user": "cm_mom7", "pass": "Abcd-1234-efgh", "profile": path});
+    let mom = ask("join", login.clone());
+    let s = ask("play", json!({"cam": mom["cam"], "profile": path, "sound": true}));
+    check_video(&s, "h264", 30);
+    assert_eq!(ask("recordings", json!({"cam": mom["cam"], "channel": 2, "day": "2026-12-28"})).as_array().unwrap().len(), 6);
+    let old = ask("play", json!({"cam": mom["cam"], "profile": path, "channel": 2, "from": "2026-12-28 03:10:00"}));
+    check_video(&old, "h264", 15);
+    let no: Value = serde_json::from_str(&answer("invite", &json!({"cam": mom["cam"], "user": "x", "pass": "Abcd-1234", "memo": "", "profile": path}).to_string())).unwrap();
+    assert!(no["error"].is_string(), "a guest cannot invite others");
+
+    let p = people();
+    assert_eq!((&p[1]["name"], &p[1]["memo"], &p[1]["admin"], &p[1]["online"]), (&json!("cm_mom7"), &json!("Mom & Dad é"), &json!(false), &json!(true)));
+    let l = ask("logins", json!({"cam": cam, "from": "2020-01-01 00:00:00", "to": "2099-01-01 00:00:00"}));
+    let l = l.as_array().unwrap();
+    assert_eq!(l.iter().filter(|x| x["user"] == "cm_mom7").count(), 1, "many requests are one visit: {l:?}");
+    assert!(l.windows(2).all(|w| w[0]["time"].as_str() >= w[1]["time"].as_str()));
+
+    ask("uninvite", json!({"cam": cam, "user": "cm_mom7"}));
+    assert_eq!(people().as_array().unwrap().len(), 1);
+    login["pass"] = json!("Abcd-1234-efgh");
+    let gone: Value = serde_json::from_str(&answer("join", &login.to_string())).unwrap();
+    assert_eq!(gone["kind"], "login", "a removed person cannot come back");
+}
+
+#[test]
+fn makes_a_qr_code() {
+    let q = ask("qr", json!({"text": format!("https://example.org/join/#{}", "Ab3_".repeat(100))}));
+    let n = q["size"].as_u64().unwrap() as usize;
+    let dots = q["dots"].as_str().unwrap();
+    assert_eq!(dots.len(), n * n);
+    assert!(dots.starts_with("11111110"), "starts with the corner mark");
+}

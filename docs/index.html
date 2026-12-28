@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CCTV Manager</title>
+<meta name="description" content="One simple app for your own security cameras. For Android and Windows. Free, no cloud, no ads.">
+<meta property="og:title" content="CCTV Manager">
+<meta property="og:description" content="One simple app for your own security cameras. Free, no cloud, no ads.">
+<meta property="og:image" content="https://jason-bourne-gg.github.io/cctv-manager/social.png">
+<link rel="icon" href="icon.png">
+<style>
+:root { color-scheme: light dark; --back: #f5f4f1; --card: #fff; --line: #d5d2ca; --ink: #1a1c1f; --soft: #596069; --accent: #8f5a00; --amber: #f5b83d }
+@media (prefers-color-scheme: dark) { :root { --back: #0f1113; --card: #191c20; --line: #30353b; --ink: #edeff1; --soft: #a3abb4; --accent: #f5b83d } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--back); color: var(--ink); font: 17px/1.55 system-ui, "Segoe UI", Roboto, sans-serif }
+main, footer { max-width: 1040px; margin: auto; padding: 0 22px }
+.hero { display: grid; grid-template-columns: 1.1fr .9fr; gap: 48px; align-items: center; padding: 72px 0 56px }
+h1 { font-size: clamp(38px, 6vw, 60px); line-height: 1.05; letter-spacing: -.03em; margin: 22px 0 16px; text-wrap: balance }
+h2 { font-size: 28px; letter-spacing: -.02em; margin: 56px 0 16px }
+p { margin: 0 0 14px; max-width: 62ch } .soft { color: var(--soft) }
+a { color: var(--accent) } a:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px; border-radius: 6px }
+.go { display: flex; flex-wrap: wrap; gap: 12px; margin: 26px 0 12px }
+.go a { background: var(--amber); color: #221700; font-weight: 600; text-decoration: none; padding: 14px 22px; border-radius: 14px }
+.go a + a { background: var(--card); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line) }
+.phones { display: grid; grid-template-columns: 1fr 1fr; gap: 16px } .phones img { width: 100%; height: auto; border-radius: 22px; border: 1px solid var(--line); display: block } .phones img + img { margin-top: 44px }
+details { border-bottom: 1px solid var(--line) } summary { cursor: pointer; padding: 14px 0; font-weight: 600 } summary:focus-visible { outline: 3px solid var(--amber); border-radius: 6px }
+ol { padding-left: 22px } li { margin: 8px 0 }
+.wrap { overflow-x: auto } table { border-collapse: collapse; width: 100%; min-width: 560px } td, th { text-align: left; padding: 12px 14px 12px 0; border-bottom: 1px solid var(--line); vertical-align: top } th { color: var(--soft); font-weight: 500 }
+footer { padding: 56px 22px 44px; color: var(--soft) }
+@media (max-width: 760px) { .hero { grid-template-columns: 1fr; padding-top: 40px; gap: 32px } }
+</style>
+</head>
+<body>
+<main>
+  <section class="hero">
+    <div>
+      <img src="icon.png" width="72" height="72" alt="">
+      <h1>Your cameras. Only yours.</h1>
+      <p>One simple app to watch your security cameras, play old recordings and share them with your family. Free, no cloud, no ads.</p>
+      <div class="go">
+        <a href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager.apk">Get it for Android</a>
+        <a href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager-Windows.zip">Get it for Windows</a>
+      </div>
+      <p class="soft">Android 10 or newer, Windows 10 or 11</p>
+    </div>
+    <div class="phones"><img src="home.png" alt="Home page with the last picture of each camera"><img src="family.png" alt="Family members and when they last watched"></div>
+  </section>
+
+  <h2>Three steps</h2>
+  <ol>
+    <li>Join the same Wi-Fi as your cameras and open the app. It finds your recorder.</li>
+    <li>Type the password of the recorder. That one password opens all its cameras.</li>
+    <li>Watch. If you like, invite your family with a link and a 6-digit code.</li>
+  </ol>
+  <p class="soft">Your phone may warn that it does not know the app, because it is not in the Play Store.</p>
+
+  <h2>Which cameras work?</h2>
+  <p>Almost every IP camera with ONVIF, a standard that most brands share.</p>
+  <div class="wrap"><table>
+    <tr><th>Brand</th><th>Works</th><th>What to do first</th></tr>
+    <tr><td>CP PLUS, Dahua</td><td>Everything</td><td>Nothing</td></tr>
+    <tr><td>Trueview</td><td>Live video and settings, on models with ONVIF</td><td>Nothing</td></tr>
+    <tr><td>Hikvision</td><td>Live video and settings</td><td>Switch on ONVIF and add a user for it</td></tr>
+    <tr><td>TP-Link Tapo</td><td>Live video, not battery models</td><td>Make a camera account in the Tapo app</td></tr>
+    <tr><td>Imou, EZVIZ</td><td>Some models</td><td>Switch on ONVIF or RTSP in their app</td></tr>
+    <tr><td>Prama, Godrej, Honeywell, Uniview, Zebronics, Secureye, others</td><td>If the box or manual says ONVIF</td><td>Switch on ONVIF if it is off</td></tr>
+  </table></div>
+  <p class="soft" style="margin-top:14px">So far only CP PLUS has been tried on real devices. <a href="https://github.com/jason-bourne-gg/cctv-manager/issues/new?template=camera.yml">Tell us how yours does.</a></p>
+
+  <h2>Questions</h2>
+  <details><summary>Which password do I need?</summary><p>The password of the recorder or camera itself, not the one of your Wi-Fi. The user name is usually <code>admin</code>. The person who installed the cameras often chose the password.</p></details>
+  <details><summary>The app does not find my cameras</summary><p>Join the same Wi-Fi as the cameras, not a guest Wi-Fi, and check that the recorder is on. You can also type the address, which the recorder shows in its menu under Network.</p></details>
+  <details><summary>It says the password is wrong, but it is right</summary><p>Check capital letters. After a few wrong tries most devices lock themselves for about half an hour, even for the right password. Hikvision needs a separate user that you add under ONVIF.</p></details>
+  <details><summary>Can I watch when I am not at home?</summary><p>Yes, with a VPN to your home. Many routers have one built in. Please do not open your cameras to the internet without one.</p></details>
+  <details><summary>Does the app send my video or password anywhere?</summary><p>No. It talks only to your own cameras. There is no account and no cloud.</p></details>
+  <details><summary>What can the owner see about family members?</summary><p>When each person last watched, and their visits of the last 30 days. The recorder keeps this list, and the invite says so.</p></details>
+  <details><summary>Can it tell me when something moves?</summary><p>Not yet. It is on the list.</p></details>
+  <details><summary>What does it cost?</summary><p>Nothing. No ads, no subscription. Volunteers make it.</p></details>
+
+  <h2>Everyone can help</h2>
+  <p>The code is open. Report a problem, tell us about your camera, or build something new. A pretend camera is included, so you can start without a real one.</p>
+  <p><a href="https://github.com/jason-bourne-gg/cctv-manager">See the project on GitHub</a></p>
+</main>
+<footer>Made with <span role="img" aria-label="love">❤️</span> in India. Not connected to any camera maker; brand names belong to their owners. <a href="https://github.com/jason-bourne-gg/cctv-manager/blob/main/CREDITS.txt">Credits</a></footer>
+</body>
+</html>

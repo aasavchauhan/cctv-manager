@@ -1,0 +1,48 @@
+name: Check
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "${{ github.workflow }}-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  windows:
+    name: Windows app and all tests
+    runs-on: windows-latest
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: choco install ffmpeg -y --no-progress
+      - name: Make test video
+        run: |
+          mkdir -p sim && cd sim
+          MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 30 -subj "/CN=General"
+          SRC="testsrc2=size=1280x720:rate=15:duration=8"
+          ffmpeg -loglevel error -f lavfi -i "$SRC" -c:v libx264 -profile:v main -g 15 -bf 0 -slices 1 -x264-params "scenecut=0:repeat-headers=1" -b:v 1500k -f h264 cam.h264
+          ffmpeg -loglevel error -f lavfi -i "$SRC" -c:v libx265 -g 15 -bf 0 -x265-params "scenecut=0:repeat-headers=1:slices=1:open-gop=0:log-level=none" -b:v 1500k -f hevc cam.h265
+      - name: Test
+        run: |
+          export SIM_DIR="$(cygpath -m "$PWD/sim")" CAMMAN_DATA="$(cygpath -m "$PWD/data")" CAMMAN_FFMPEG="$(cygpath -m "$(command -v ffmpeg)")"
+          cargo test --workspace -- --include-ignored
+      - run: cargo build --release -p cctv-manager
+      - uses: actions/upload-artifact@v7
+        with: { name: windows, path: target/release/cctv-manager.exe }
+
+  android:
+    name: Android app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21", cache: gradle }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p camcore
+      - run: bash android/build.sh debug
+      - uses: actions/upload-artifact@v7
+        with: { name: android, path: android/app/build/outputs/apk/debug/app-debug.apk }
