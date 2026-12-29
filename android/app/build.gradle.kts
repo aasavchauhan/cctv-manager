@@ -11,8 +11,8 @@ android {
         minSdk = 29
         // With 37, Android asks the user before an app may reach devices on the Wi-Fi (ACCESS_LOCAL_NETWORK). Ask for it before the first search then.
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1"
+        versionCode = 4
+        versionName = "1.1.1"
     }
     // A release is signed with your own key when these are set; otherwise it is not signed, so that nobody publishes one with the test key by accident. For your own phone, use a debug build.
     val store = System.getenv("CCTV_MANAGER_KEYSTORE")

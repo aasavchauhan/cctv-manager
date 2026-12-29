@@ -333,13 +333,18 @@ impl App {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(format!("{} {}", &m.code[..4], &m.code[4..])).size(28.0).strong().color(accent()));
-            ui.label(muted("Tell them this code in a call or face to face, not in the same chat as the link."));
+            if ui.button("Copy the code").clicked() {
+                ui.ctx().copy_text(m.code.clone());
+                self.note("Code copied. Send it another way than the link.", false);
+            }
+            ui.add_space(2.0);
+            ui.label(muted("They need this code too. Send it another way than the link, such as in an SMS or a call."));
         });
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.add(primary("Copy the link")).clicked() {
-                ui.ctx().copy_text(format!("Watch our cameras with CCTV Manager. This invite is only for {}. I will tell you the code. Open this link:\n{}", f.name.trim(), m.link));
-                self.note("Copied. Paste it into a message.", false);
+                ui.ctx().copy_text(format!("Watch our cameras with CCTV Manager. This invite is only for {}. I will send you the code another way. Open this link:\n{}", f.name.trim(), m.link));
+                self.note("Link copied. Paste it into a message.", false);
             }
             keep &= !ui.button("Done").clicked();
         });

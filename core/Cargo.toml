@@ -1,6 +1,6 @@
 [package]
 name = "camcore"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 license = "MIT"
 description = "Finds IP cameras, changes their settings and reads their video. Shared by the Windows and Android apps."

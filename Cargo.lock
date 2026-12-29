@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "camcore"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "if-addrs",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "camcore-android"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "camcore",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "cctv-manager"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "base64",
  "camcore",
