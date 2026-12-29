@@ -21,7 +21,7 @@ part() { # Rust's name, the NDK's name, Android's name
   local v="${1//-/_}"
   rustup target list --installed | grep -qx "$1" || rustup target add "$1"
   env "CARGO_TARGET_$(echo "$v" | tr '[:lower:]' '[:upper:]')_LINKER=$NDK/${2}29-clang$CMD" "CC_$v=$NDK/clang$EXE" "CFLAGS_$v=--target=${2}29" "AR_$v=$NDK/llvm-ar$EXE" \
-    cargo build -p camcore-android --release --target "$1"
+    cargo build -p camcore-android --release --locked --target "$1"
   mkdir -p "android/app/src/main/jniLibs/$3"
   cp "$CARGO_TARGET_DIR/$1/release/libcamcore_android.so" "android/app/src/main/jniLibs/$3/"
 }
@@ -32,5 +32,6 @@ else part armv7-linux-androideabi armv7a-linux-androideabi armeabi-v7a; fi
 mkdir -p android/app/src/main/assets && cp CREDITS.txt android/app/src/main/assets/credits.txt
 sh android/gradlew -p android --console=plain ":app:assemble$([ "$KIND" = debug ] && echo Debug || echo Release)"
 APK="android/app/build/outputs/apk/$KIND/app-$KIND.apk"
+[ -f "$APK" ] || { APK="${APK%.apk}-unsigned.apk"; echo "Not signed, so no phone installs it. For a release, set CCTV_MANAGER_KEYSTORE and CCTV_MANAGER_KEY_PASSWORD."; }
 ls -l "$APK"
 [ "${2:-}" != install ] || "$SDK/platform-tools/adb$EXE" install -r "$APK"

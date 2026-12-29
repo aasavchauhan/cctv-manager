@@ -66,7 +66,7 @@ fun HelpScreen(onBack: () -> Unit) = Page("FAQs", onBack) {
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 28.dp), Arrangement.spacedBy(24.dp)) {
         Big("Which cameras work?", Modifier.fillMaxWidth(), quiet = true) { brands = true }
-        questions.forEach { (title, list) -> Group(title) { list.forEach { (q, a) -> Question(q, a) } } }
+        questions.forEach { (title, list) -> Group(title, grows = false) { list.forEach { (q, a) -> Question(q, a) } } }
     }
     if (brands) BrandsSheet { brands = false }
 }

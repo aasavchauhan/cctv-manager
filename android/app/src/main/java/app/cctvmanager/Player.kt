@@ -98,6 +98,7 @@ class Player(private val app: Context, val source: Source) {
     }
 
     fun again() {
+        Model.tryAgain(source.device)
         run?.end()
         last = run
         run = null
@@ -163,7 +164,8 @@ class Player(private val app: Context, val source: Source) {
                     Model.failed(source.device, e)
                     message = e.message ?: ""
                     if (e.kind == "login" || e.kind == "changed") { state = Phase.Login; break }
-                    if (e.kind == "unsupported" || source.from != null) { state = Phase.Failed; break }
+                    // "cut": the line broke after the login was sent. Trying again by itself could lock the account.
+                    if (e.kind == "unsupported" || e.kind == "cut" || source.from != null) { state = Phase.Failed; break }
                 } catch (e: Throwable) { // also when the phone runs out of memory
                     if (ended) break
                     Model.note("video: ${why(e)}")
@@ -227,7 +229,9 @@ class Player(private val app: Context, val source: Source) {
                 val meta = LongArray(3)
                 var started = false
                 while (!ended && !broken) {
+                    val asked = System.nanoTime()
                     val n = Core.next(stream, buf, meta)
+                    if (System.nanoTime() - asked > 5_000_000) waited = System.nanoTime()
                     if (n == -2) continue
                     if (n < 0) break
                     val (time, isVideo, key) = meta
@@ -276,11 +280,14 @@ class Player(private val app: Context, val source: Source) {
 
         @Volatile private var finished = false
         @Volatile private var broken = false
+        /** When the app last had to wait for the camera. Live video that comes without any waiting is old: it stood in line. */
+        @Volatile private var waited = System.nanoTime()
 
         /** Puts decoded pictures on screen at an even pace. */
         private fun show(c: MediaCodec, onPicture: () -> Unit) {
             val info = MediaCodec.BufferInfo()
             var base = 0L
+            var hurry = false
             while (!ended && !finished) {
                 val i = c.dequeueOutputBuffer(info, 20_000)
                 if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -289,13 +296,16 @@ class Player(private val app: Context, val source: Source) {
                     w = if (crop) f.getInteger("crop-right") - f.getInteger("crop-left") + 1 else f.getInteger(MediaFormat.KEY_WIDTH)
                     h = if (crop) f.getInteger("crop-bottom") - f.getInteger("crop-top") + 1 else f.getInteger(MediaFormat.KEY_HEIGHT)
                 }
+                if (i == MediaCodec.INFO_TRY_AGAIN_LATER && hurry) { hurry = false; base = 0 }
                 if (i < 0) continue
                 val now = System.nanoTime()
                 val time = info.presentationTimeUs * 1000
+                // After a break in the Wi-Fi, old pictures stand in line. Show them quickly until none is left, then the video is live again.
+                if (source.from == null && now - waited > 400_000_000) hurry = true
                 // A short waiting line hides uneven Wi-Fi. Start a new one after a jump.
                 if (base == 0L || base + time < now - 150_000_000 || base + time > now + 400_000_000) base = now + 80_000_000 - time
                 val early = (base + time - now) / 1_000_000
-                if (early > 0) Thread.sleep(early)
+                if (early > 0 && !hurry) Thread.sleep(early)
                 c.releaseOutputBuffer(i, true)
                 if (state != Phase.Playing) { state = Phase.Playing; message = "" }
                 val ms = info.presentationTimeUs / 1000

@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Align2, Color32, ColorImage, FontId, Layout, Rec
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 const SOURCE: &str = "https://github.com/jason-bourne-gg/cctv-manager";
 
@@ -17,6 +17,10 @@ const SOURCE: &str = "https://github.com/jason-bourne-gg/cctv-manager";
 pub struct Stills {
     shown: HashMap<(u64, usize), (TextureHandle, SystemTime)>,
     asked: HashSet<(u64, usize)>,
+    /// The first picture did not come.
+    failed: HashSet<(u64, usize)>,
+    /// When the file was last looked at, and how old it was.
+    looked: HashMap<(u64, usize), (Instant, Option<SystemTime>)>,
 }
 
 pub fn still_file(d: &Dev, ch: usize) -> PathBuf {
@@ -27,23 +31,26 @@ pub fn still_file(d: &Dev, ch: usize) -> PathBuf {
 
 /// Save a picture on another thread. `small` is enough for Home.
 pub fn save_picture(img: Arc<ColorImage>, file: PathBuf, small: bool, done: impl FnOnce(bool) + Send + 'static) {
-    std::thread::spawn(move || {
-        let raw: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
-        let ok = image::RgbImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw).is_some_and(|i| {
-            let i = if small && i.width() > 640 { image::imageops::thumbnail(&i, 640, 640 * i.height() / i.width()) } else { i };
-            let new = file.with_extension("new");
-            let write = || -> image::ImageResult<()> {
-                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(std::fs::File::create(&new)?), if small { 80 } else { 93 }).encode_image(&i)?;
-                Ok(std::fs::rename(&new, &file)?)
-            };
-            write().is_ok()
-        });
-        done(ok);
-    });
+    std::thread::spawn(move || done(write_picture(&img, &file, small)));
+}
+
+pub fn write_picture(img: &ColorImage, file: &Path, small: bool) -> bool {
+    let raw: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b()]).collect();
+    image::RgbImage::from_raw(img.size[0] as u32, img.size[1] as u32, raw).is_some_and(|i| {
+        let i = if small && i.width() > 640 { image::imageops::thumbnail(&i, 640, 640 * i.height() / i.width()) } else { i };
+        let new = file.with_extension("new");
+        let write = || -> image::ImageResult<()> {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::BufWriter::new(std::fs::File::create(&new)?), if small { 80 } else { 93 }).encode_image(&i)?;
+            Ok(std::fs::rename(&new, file)?)
+        };
+        write().is_ok()
+    })
 }
 
 fn load(file: &Path) -> Option<ColorImage> {
-    let i = image::open(file).ok()?.to_rgb8();
+    let i = image::open(file).ok()?;
+    // Graphics cards refuse very wide pictures, and that would close the app each time it starts.
+    let i = if i.width().max(i.height()) > 1280 { i.thumbnail(1280, 1280) } else { i }.to_rgb8();
     Some(ColorImage::from_rgb([i.width() as usize, i.height() as usize], i.as_raw()))
 }
 
@@ -83,8 +90,10 @@ fn group(ui: &mut Ui, head: &str, f: impl FnOnce(&mut Ui)) {
 impl App {
     /// "You are away", with the name of the right Wi-Fi when it is known.
     pub fn away(&self) -> Option<String> {
-        let lost: Vec<&Dev> = self.devs.iter().filter(|d| d.status == Status::Offline).collect();
-        if !self.searched || lost.is_empty() || lost.len() < self.devs.len() || lost.iter().any(|d| d.near) {
+        // Only devices that somebody signed in to. Others on this network say nothing about where the own ones are.
+        let mine: Vec<&Dev> = self.devs.iter().filter(|d| !d.s.user.is_empty()).collect();
+        let lost: Vec<&Dev> = mine.iter().filter(|d| matches!(d.status, Status::Offline | Status::Trouble(_))).copied().collect();
+        if !self.searched || lost.is_empty() || lost.len() < mine.len() || lost.iter().any(|d| d.near) {
             return None;
         }
         Some(match lost.iter().map(|d| d.s.network.as_str()).find(|n| !n.is_empty() && *n != self.wifi) {
@@ -93,9 +102,22 @@ impl App {
         })
     }
 
+    /// Devices with a login are here, but none of them answers.
+    pub fn silent(&self) -> bool {
+        self.searched && self.devs.iter().any(|d| !d.s.user.is_empty() && matches!(d.status, Status::Offline | Status::Trouble(_)))
+    }
+
     fn still(&mut self, d: &Dev, ch: usize) -> Option<(TextureHandle, SystemTime)> {
         let (key, file) = ((d.id, ch), still_file(d, ch));
-        let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+        // Once a second is enough. The window is drawn far more often.
+        let time = match self.stills.looked.get(&key) {
+            Some((at, time)) if at.elapsed().as_millis() < 1000 => *time,
+            _ => {
+                let time = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                self.stills.looked.insert(key, (Instant::now(), time));
+                time
+            }
+        };
         if let (Some(t), true) = (time, self.stills.shown.get(&key).map(|s| s.1) != time) {
             if let Some(i) = load(&file) {
                 let tex = self.ctx.load_texture("still", i, TextureOptions::LINEAR);
@@ -103,13 +125,15 @@ impl App {
             }
         }
         // Never watched on this PC: get one picture, one camera after the other.
-        if time.is_none() && d.status == Status::Ready && self.stills.asked.len() < 64 && !self.still_busy && self.stills.asked.insert(key) {
+        if time.is_none() && !self.no_video && d.status == Status::Ready && self.stills.asked.len() < 64 && !self.still_busy && self.stills.asked.insert(key) {
             if let (Some(cam), Some(s)) = (d.cam.clone(), d.channels.get(ch).and_then(|c| c.streams.last()).cloned()) {
                 self.still_busy = true;
-                self.bg(move || photo(&cam, &s.profile, &file), |a, r| {
+                self.bg(move || photo(&cam, &s.profile, &file), move |a, r| {
                     a.still_busy = false;
+                    a.stills.looked.remove(&key);
                     if let Err(e) = r {
                         log(&format!("first picture: {e}"));
+                        a.stills.failed.insert(key);
                     }
                 });
             }
@@ -123,28 +147,49 @@ impl App {
         title(ui, &if name.is_empty() { hello.to_string() } else { format!("{hello}, {name}") });
         ui.add_space(8.0);
         if self.devs.iter().all(|d| d.s.user.is_empty()) {
-            let (head, text) = if self.searching { ("Looking for your cameras", "This takes a few seconds.") }
-                else if self.devs.is_empty() { ("No cameras found yet", "Connect this PC to the same Wi-Fi or cable network as your cameras. The app finds them for you.") }
+            let signing = self.devs.iter().any(|d| d.status == Status::SigningIn);
+            // How the last try went. The window with the password is closed by then.
+            let bad = self.devs.iter().find(|d| matches!(d.status, Status::Refused | Status::Trouble(_))).map(|d| (d.id, if let Status::Trouble(t) = &d.status { t.clone() } else { String::new() }));
+            let wait = signing || self.searching && bad.is_none();
+            let (head, text) = if signing { ("Signing in", "This takes a few seconds.") }
+                else if self.searching && bad.is_none() { ("Looking for your cameras", "This takes a few seconds.") }
+                else if let Some((_, why)) = &bad {
+                    if why.is_empty() { ("Wrong user name or password", "This is the password of the recorder itself, not of your Wi-Fi. After a few wrong tries it locks itself for about half an hour.") } else { ("Signing in did not work", why.as_str()) }
+                }
+                else if self.devs.is_empty() { ("No cameras found yet", "Is this PC on the same Wi-Fi or cable network as the cameras? Is the recorder switched on?") }
                 else { ("Your cameras are here", "Sign in to your recorder once and see every camera. Your password stays on this PC.") };
-            if empty(ui, head, text, if self.searching { "" } else if self.devs.is_empty() { "Search again" } else { "Sign in" }) {
-                match self.devs.iter().find(|d| d.recorder()).or(self.devs.first()).map(|d| d.id) {
+            if empty(ui, head, text, if wait { "" } else if self.devs.is_empty() { "Search again" } else { "Sign in" }) {
+                match bad.map(|b| b.0).or(self.devs.iter().find(|d| d.recorder()).or(self.devs.first()).map(|d| d.id)) {
                     Some(id) => self.open_sign_in(id),
                     None => self.search(true),
                 }
             }
             ui.vertical_centered(|ui| {
-                if ui.button("I have an invite").clicked() {
+                if wait {
+                    ui.add(egui::Spinner::new().size(26.0).color(AMBER));
+                    ui.add_space(8.0);
+                }
+                if !signing && ui.button("I have an invite").clicked() {
                     self.open_join();
+                }
+                if !wait && ui.button("Type the address").clicked() {
+                    self.type_address();
+                }
+                if !wait && ui.button("Help").clicked() {
+                    self.page = Page::Help;
                 }
             });
             return;
         }
         let shown = self.home_sources();
         let ready = shown.iter().filter(|s| self.dev(s.0 .0).is_some_and(|d| d.status == Status::Ready)).count();
-        let trouble = self.devs.iter().find(|d| matches!(d.status, Status::Refused | Status::Changed)).map(|d| (d.id, d.title().to_string(), d.status == Status::Changed));
+        let trouble = self.devs.iter().find(|d| !d.s.user.is_empty() && matches!(d.status, Status::Refused | Status::Changed | Status::Found)).map(|d| (d.id, d.title().to_string(), d.status == Status::Changed));
         let away = self.away();
         let mut lost: Vec<String> = shown.iter().filter_map(|s| self.dev(s.0 .0)).filter(|d| self.searched && matches!(d.status, Status::Offline | Status::Trouble(_))).map(|d| d.title().to_string()).collect();
         lost.dedup();
+        if self.no_video {
+            banner(ui, crate::video::MISSING);
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             card(ui, |ui| ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
@@ -155,24 +200,33 @@ impl App {
                     Some((_, n, true)) => format!("{n} looks like another device"),
                     Some((_, n, false)) => format!("{n} needs its password again"),
                     None if away.is_some() => "Your cameras are out of reach".into(),
-                    None if ready == 0 => "Looking for your cameras".into(),
+                    None if ready == 0 && (self.searching || self.retrying || !self.silent()) => "Looking for your cameras".into(),
+                    None if ready == 0 => "Your cameras are not answering".into(),
                     None if ready == shown.len() => if ready == 1 { "Your camera is ready".into() } else { format!("All {ready} cameras are ready") },
                     None => format!("{ready} of {} cameras are ready", shown.len()),
                 }).size(17.0).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !lost.is_empty() {
-                        let b = if away.is_some() { primary("Try again") } else { egui::Button::new("Try again") };
-                        if ui.add_enabled(!self.retrying, b.min_size(egui::vec2(110.0, 38.0))).clicked() {
+                        let size = egui::vec2(110.0, 38.0);
+                        let hit = ui.add_enabled_ui(!self.retrying, |ui| if away.is_some() { ui.add(primary("Try again").min_size(size)) } else { ui.add(egui::Button::new("Try again").min_size(size)) }).inner.clicked();
+                        if hit {
                             self.retry(true);
                         }
                         if self.retrying {
                             ui.spinner();
                         }
                     }
-                    match trouble {
-                    Some((id, ..)) if ui.add(primary("Look into it").min_size(egui::vec2(130.0, 38.0))).clicked() => self.open_trouble(id),
-                    None if ui.add_enabled(ready > 0, primary("Watch live").min_size(egui::vec2(130.0, 38.0))).clicked() => self.page = Page::Live,
-                    _ => {}
+                    let big = egui::vec2(130.0, 38.0);
+                    if let Some((id, ..)) = trouble {
+                        if ui.add(primary("Look into it").min_size(big)).clicked() {
+                            self.open_trouble(id);
+                        }
+                        // One device with trouble does not keep anybody from watching the others.
+                        if ready > 0 && ui.add(egui::Button::new("Watch live").min_size(big)).clicked() {
+                            self.page = Page::Live;
+                        }
+                    } else if ui.add_enabled(ready > 0, primary("Watch live").min_size(big)).clicked() {
+                        self.page = Page::Live;
                     }
                 });
             }));
@@ -180,7 +234,13 @@ impl App {
             if let Some(t) = &away {
                 banner(ui, t);
             } else if !lost.is_empty() {
-                banner(ui, &format!("Not answering: {}. Check the power and the cable. The app keeps trying by itself.", lost.join(", ")));
+                // The addresses fit, but the name of the Wi-Fi does not. Many homes have two names, so only ask.
+                let other = self.devs.iter().filter(|d| d.status == Status::Offline).map(|d| d.s.network.as_str()).find(|n| !n.is_empty() && !self.wifi.is_empty() && *n != self.wifi);
+                let next = if self.devs.iter().any(|d| matches!(d.status, Status::Trouble(_))) { "Then press Try again." } else { "The app keeps trying by itself." };
+                banner(ui, &match other {
+                    Some(n) => format!("Not answering: {}. Last found on the Wi-Fi \"{n}\". Are you on another network? If not, check the power and the cable.", lost.join(", ")),
+                    None => format!("Not answering: {}. Check the power and the cable. {next}", lost.join(", ")),
+                });
             }
             let w = ui.available_width();
             let cols = if shown.len() == 1 { 1 } else if w > 1050.0 { 4 } else if w > 640.0 { 3 } else { 2 }.min(shown.len().max(1));
@@ -202,8 +262,7 @@ impl App {
                 if self.devs.iter().any(|d| d.recorder()) && row(ui, "Old recordings", "Pick a day and watch it", |ui| ui.button("Open").clicked()) {
                     self.page = Page::Recordings;
                 }
-                let last = self.last_visitor();
-                if row(ui, "Family", last.as_deref().unwrap_or("Share the cameras, see who watched"), |ui| ui.button("Open ").clicked()) {
+                if row(ui, "Family", "Share the cameras with people at home", |ui| ui.button("Open ").clicked()) {
                     self.page = Page::Family;
                 }
             });
@@ -240,7 +299,7 @@ impl App {
             }
             None => {
                 p.rect_filled(top, round, Color32::from_rgb(20, 22, 25));
-                p.text(top.center(), Align2::CENTER_CENTER, if d.status == Status::Ready { "Getting the first picture" } else { "No picture yet" }, FontId::proportional(13.0), ON_VIDEO);
+                p.text(top.center(), Align2::CENTER_CENTER, if d.status == Status::Ready && !self.no_video && !self.stills.failed.contains(&s) { "Getting the first picture" } else { "No picture yet" }, FontId::proportional(13.0), ON_VIDEO);
             }
         }
         let y = area.bottom() - 23.0;
@@ -260,7 +319,7 @@ impl App {
             ui.set_max_width(760.0);
             group(ui, "You", |ui| {
                 row(ui, "Your name", "Only used to say hello. It stays on this PC.", |ui| {
-                    if ui.add(egui::TextEdit::singleline(&mut self.data.me).char_limit(30).hint_text("Name").desired_width(220.0).margin(egui::vec2(8.0, 7.0))).lost_focus() {
+                    if ui.add(field(egui::TextEdit::singleline(&mut self.data.me).char_limit(30).hint_text("Name").desired_width(220.0))).lost_focus() {
                         self.save();
                     }
                 });
@@ -292,7 +351,7 @@ impl App {
                 if row(ui, "FAQs", "Passwords, family, watching from outside, and which cameras work", |ui| ui.button("Read").clicked()) {
                     self.page = Page::Help;
                 }
-                if row(ui, "Problem report", "Copies what went wrong lately, to paste into a message. It holds no passwords.", |ui| ui.button("Copy").clicked()) {
+                if row(ui, "Problem report", "Copies what went wrong lately, to paste into a message. It holds no passwords, but it can show camera addresses and folder names. Read it before you post it.", |ui| ui.button("Copy").clicked()) {
                     let t = std::fs::read_to_string(store::dir().join("log.txt")).unwrap_or_default();
                     let cut = t.len().saturating_sub(20_000);
                     ui.ctx().copy_text(t[(cut..t.len()).find(|i| t.is_char_boundary(*i)).unwrap_or(0)..].into());
@@ -306,12 +365,14 @@ impl App {
                 if row(ui, "Credits", "The open-source work inside this app", |ui| ui.button("Read ").clicked()) {
                     self.page = Page::Credits;
                 }
-                row(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), "", |_| {});
+                if row(ui, concat!("Version ", env!("CARGO_PKG_VERSION")), "The app does not look for new versions by itself.", |ui| ui.button("Look for a new version").clicked()) {
+                    open_outside(&format!("{SOURCE}/releases/latest"));
+                }
             });
             if !self.devs.is_empty() {
                 group(ui, "Account", |ui| {
                     if row(ui, "Sign out on this PC", "Removes your cameras and their passwords from this PC. Nothing changes on the cameras.", |ui| ui.button(RichText::new("Sign out").color(bad())).clicked()) {
-                        self.ask("Sign out?", "This removes your cameras and their passwords from this PC. Nothing changes on the cameras or the recorder.", "Sign out", App::sign_out);
+                        self.ask("Sign out?", "This removes your cameras and their passwords from this PC. Nothing changes on the cameras or the recorder. Photos and videos that you saved stay on this PC.", "Sign out", App::sign_out);
                     }
                 });
             }
@@ -386,6 +447,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_very_wide_picture_gets_smaller() {
+        let f = std::env::temp_dir().join(format!("cctv-wide-{}.png", std::process::id()));
+        image::RgbImage::new(20_000, 64).save(&f).unwrap();
+        let size = super::load(&f).unwrap().size;
+        std::fs::remove_file(&f).unwrap();
+        assert!(size[0] == 1280 && size[1] >= 1, "{size:?}");
+    }
 
     #[test]
     fn says_how_old_a_picture_is() {

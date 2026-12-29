@@ -22,8 +22,13 @@ pub fn set_log(f: fn(&str)) {
 
 pub(crate) fn log(line: &str) {
     if let Some(f) = LOG.get() {
-        f(line);
+        f(&one_line(line));
     }
+}
+
+/// Some lines hold words that a device chose. This way it can neither fill up the log nor write lines of its own.
+pub fn one_line(s: &str) -> String {
+    s.chars().take(300).map(|c| if c.is_control() { ' ' } else { c }).collect()
 }
 
 /// FAQs for the Help page of both apps: a title, then questions with their answers.
@@ -50,6 +55,12 @@ pub fn help(mine: &str) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_device_cannot_write_lines_of_its_own() {
+        assert_eq!(super::one_line("no\r\n2026-12-29 signed in\u{1b}[2J"), "no  2026-12-29 signed in [2J");
+        assert_eq!(super::one_line(&"é".repeat(5000)).chars().count(), 300);
+    }
+
     #[test]
     fn every_question_has_an_answer() {
         let (a, w) = (super::help("a"), super::help("w"));

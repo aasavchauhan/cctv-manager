@@ -126,12 +126,11 @@ fn a_wrong_password_is_tried_only_once() {
     let bad = sim.open("nope").unwrap();
     assert!(matches!(bad.info(), Err(Fail::Login(_))));
     assert_eq!(sim.count("refused"), 1);
-    // Video with a password that stopped working: refuse once, then stay quiet.
+    // Video with the same password does not even ask: the camera has said no already.
     let p = Player::start(live(Arc::new(bad), "P0_0"), (320, 180), Context::default());
     assert!(until(8, || p.state() == State::Refused("login")));
-    let n = sim.count("refused");
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!((sim.count("refused"), n), (2, 2));
+    assert_eq!(sim.count("refused"), 1);
 }
 
 fn watch(port: u16, extra: &[&str]) {

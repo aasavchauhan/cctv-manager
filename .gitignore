@@ -11,6 +11,16 @@ android/local.properties
 # Signing keys must never be shared
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+keystore.properties
+
+# What the tests make
+/sim/
+/data/
+*.h264
+*.h265
 
 # Editors and Python
 .idea/

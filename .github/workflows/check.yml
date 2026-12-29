@@ -18,7 +18,7 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
           rustup default stable-x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: choco install ffmpeg -y --no-progress
+      - run: choco install ffmpeg --version=9.1.0 -y --no-progress # the version that comes with the app
       - name: Make test video
         run: |
           mkdir -p sim && cd sim
@@ -29,10 +29,12 @@ jobs:
       - name: Test
         run: |
           export SIM_DIR="$(cygpath -m "$PWD/sim")" CAMMAN_DATA="$(cygpath -m "$PWD/data")" CAMMAN_FFMPEG="$(cygpath -m "$(command -v ffmpeg)")"
-          cargo test --workspace -- --include-ignored
-      - run: cargo build --release -p cctv-manager
+          cargo test --locked --workspace -- --include-ignored
+      - run: cargo build --locked --release -p cctv-manager
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: windows, path: target/release/cctv-manager.exe }
+        # Not for pull requests from other people: their files would look like ours.
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        with: { name: test-build-windows, path: target/release/cctv-manager.exe, retention-days: 7 }
 
   android:
     name: Android app
@@ -42,7 +44,9 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with: { distribution: temurin, java-version: "21", cache: gradle }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test -p camcore
+      - run: rustup update stable
+      - run: cargo test --locked -p camcore
       - run: bash android/build.sh debug
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: android, path: android/app/build/outputs/apk/debug/app-debug.apk }
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        with: { name: test-build-android, path: android/app/build/outputs/apk/debug/app-debug.apk, retention-days: 7 }

@@ -4,7 +4,7 @@ use crate::trust::{Door, Trust};
 use crate::xml::{declarations, escape, El, TDS, TIMG, TR2, TRT};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use sha1::{Digest, Sha1};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -19,7 +19,7 @@ struct Base {
     path: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Camera {
     pub host: String,
     user: String,
@@ -31,6 +31,26 @@ pub struct Camera {
     web: Arc<OnceLock<(u16, bool)>>,
     pub trust: Trust,
     login: Arc<Mutex<Logins>>,
+    /// Whoever holds this may try the login. See `careful`.
+    turn: Arc<Mutex<()>>,
+    /// The same for the web page, until it has taken the login once.
+    web_turn: Arc<Mutex<()>>,
+    /// Port and path of each video stream, once asked. A busy camera can take seconds to say it again.
+    doors: Arc<Mutex<BTreeMap<String, (u16, String)>>>,
+}
+
+/// Without the login, so that it can never end up in a log.
+impl std::fmt::Debug for Camera {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Camera({}:{})", self.host, self.base.port)
+    }
+}
+
+/// What a login is used for. Some brands keep separate accounts for the two, so one says little about the other.
+#[derive(Clone, Copy)]
+pub(crate) enum For {
+    Settings,
+    Video,
 }
 
 /// How each door wants to be answered. Known answers save one round trip and one handshake for every request.
@@ -39,7 +59,25 @@ struct Logins {
     ways: BTreeMap<(u16, bool), Way>,
     /// Known answers that were turned down. After two, every request asks for a fresh question.
     misses: u32,
+    /// When the device last accepted this login, for settings and for video.
+    accepted: [Option<Instant>; 2],
+    /// The device refused this login. It is not sent again; signing in again makes a new `Camera`.
+    refused: bool,
+    /// When somebody last waited in vain for the device, and whether the login was on its way then.
+    silent: Option<(Instant, bool)>,
+    /// Requests that the web page turned down although the login is right, and whether it ever took one.
+    barred: BTreeSet<String>,
+    web_works: bool,
 }
+
+impl Logins {
+    fn proven(&self, what: For) -> bool {
+        self.accepted[what as usize].is_some_and(|t| t.elapsed() < LATELY)
+    }
+}
+
+/// For this long after a good login, requests may carry it side by side. After that, somebody may have changed the password.
+const LATELY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 enum Way {
@@ -230,7 +268,7 @@ fn open_reply(r: &Reply) -> Res<El> {
 impl Camera {
     fn blank(host: &str, base: Base, trust: &Trust) -> Camera {
         let services = [(TDS.to_string(), base.path.clone())].into();
-        Camera { host: host.into(), user: String::new(), pass: String::new(), base, services, clock_gap: 0, web: Default::default(), trust: trust.clone(), login: Default::default() }
+        Camera { host: host.into(), user: String::new(), pass: String::new(), base, services, clock_gap: 0, web: Default::default(), trust: trust.clone(), login: Default::default(), turn: Default::default(), web_turn: Default::default(), doors: Default::default() }
     }
 
     /// See whether ONVIF answers here. The clock is the one thing that everybody may ask.
@@ -334,6 +372,68 @@ impl Camera {
         Ok(cam)
     }
 
+    fn wrong() -> Fail {
+        Fail::Login("Wrong user name or password.".into())
+    }
+
+    fn cut() -> Fail {
+        Fail::Cut("The device broke off the sign-in. Try again in a moment. If this keeps happening, the password may have changed.".into())
+    }
+
+    /// Cameras lock the account after a few wrong passwords, and an app that shows eight cameras asks eight things at once.
+    /// So while nobody knows whether the login still works, one request goes alone. The others wait for its result,
+    /// and after a refusal nothing with this login is sent any more. Only for questions that every account may ask.
+    pub(crate) fn careful<T>(&self, what: For, ask: impl FnOnce() -> Res<T>) -> Res<T> {
+        let came = Instant::now();
+        let turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let l = self.login.lock().unwrap();
+            if l.refused {
+                return Err(Self::wrong());
+            }
+            if let Some((_, cut)) = l.silent.filter(|s| s.0 > came) {
+                return Err(if cut { Self::cut() } else { Fail::Offline("The device stopped answering.".into()) });
+            }
+            if l.proven(what) {
+                drop(l);
+                drop(turn);
+                let r = ask();
+                if matches!(r, Err(Fail::Login(_))) {
+                    self.login.lock().unwrap().accepted[what as usize] = None; // from now on one at a time again
+                }
+                return r;
+            }
+        }
+        let r = ask();
+        let mut l = self.login.lock().unwrap();
+        match &r {
+            Ok(_) => l.accepted[what as usize] = Some(Instant::now()),
+            Err(Fail::Login(_)) => l.refused = true,
+            Err(e @ (Fail::Offline(_) | Fail::Cut(_))) => l.silent = Some((Instant::now(), matches!(e, Fail::Cut(_)))),
+            Err(_) => {}
+        }
+        drop(turn);
+        r
+    }
+
+    /// Make sure that the login still works before several things, or something that not every account may do, are asked.
+    fn prove(&self) -> Res<()> {
+        let known = { let l = self.login.lock().unwrap(); l.proven(For::Settings) && !l.refused };
+        // An account from an invite may often not ask this. It asks one thing at a time anyway.
+        if known || self.services.is_empty() { Ok(()) } else { self.info().map(|_| ()) }
+    }
+
+    /// A refusal right after the login was accepted is about this one thing. The password is fine.
+    fn not_allowed() -> Fail {
+        Fail::Other("This login may not do that on the device. The admin login may.".into())
+    }
+
+    /// Ask for something that not every account may do.
+    fn ask(&self, ns: &str, body: &str) -> Res<El> {
+        self.prove()?;
+        self.call(ns, body).map_err(|e| if let Fail::Login(_) = e { Self::not_allowed() } else { e })
+    }
+
     /// Ask one thing over the web. `make` builds the request around the login: a header line, or a part of the message.
     fn send(&self, (port, tls): (u16, bool), (method, path): (&str, &str), wait: Duration, make: &dyn Fn(&str, &str) -> String) -> Res<Reply> {
         let began = Instant::now();
@@ -360,11 +460,13 @@ impl Camera {
         let key = (port, method == "POST");
         let sign = |q: &str, n: u32| format!("Authorization: {}\r\n", digest_again(q, n, method, path, &self.user, &self.pass));
         let token = || token(&self.user, &self.pass, self.clock_gap);
-        let refused = |r: &Reply| r.status == 401 || String::from_utf8_lossy(&r.body).contains("NotAuthorized");
+        // Some cameras refuse with a fault inside a good answer. The word alone could also be somebody's name on the recorder.
+        let refused = |r: &Reply| r.status == 401 || method == "POST" && { let t = String::from_utf8_lossy(&r.body); t.contains("NotAuthorized") && t.contains("Fault") };
         let closing = |r: &Reply| r.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
         let known = {
             let mut l = self.login.lock().unwrap();
-            let w = (l.misses < 2).then(|| l.ways.get_mut(&key)).flatten();
+            // An old answer that is turned down could count as a wrong password, so use it only while the login is known to work.
+            let w = (l.misses < 2 && l.proven(For::Settings)).then(|| l.ways.get_mut(&key)).flatten();
             w.map(|w| {
                 if let Way::Digest(_, n) = w {
                     *n += 1;
@@ -378,6 +480,9 @@ impl Camera {
             None => go(&mut c, "", "")?,
         };
         if !refused(&r) {
+            if known.is_some() {
+                self.login.lock().unwrap().accepted[For::Settings as usize] = Some(Instant::now());
+            }
             return Ok(r);
         }
         if known.is_some() {
@@ -387,15 +492,22 @@ impl Camera {
         }
         // Answer one fresh question, so a wrong password is only counted once.
         let ask = r.challenge().map(str::to_string).filter(|_| r.status == 401);
+        if matches!(known, Some(Way::Token)) && ask.is_none() {
+            return Ok(r); // there was no question, so the same answer again would only be one more wrong try
+        }
         if closing(&r) {
             c = open()?;
         }
+        let sure = self.login.lock().unwrap().proven(For::Settings);
+        let cut = |e: Fail| if !sure && matches!(e, Fail::Offline(_)) { Self::cut() } else { e };
         let (r, way) = match ask {
-            Some(q) => (go(&mut c, &sign(&q, 1), "")?, Way::Digest(q, 1)),
-            None => (go(&mut c, "", &token())?, Way::Token),
+            Some(q) => (go(&mut c, &sign(&q, 1), "").map_err(cut)?, Way::Digest(q, 1)),
+            None => (go(&mut c, "", &token()).map_err(cut)?, Way::Token),
         };
         if !refused(&r) {
-            self.login.lock().unwrap().ways.insert(key, way);
+            let mut l = self.login.lock().unwrap();
+            l.ways.insert(key, way);
+            l.accepted[For::Settings as usize] = Some(Instant::now());
         }
         Ok(r)
     }
@@ -423,12 +535,16 @@ impl Camera {
     }
 
     pub fn info(&self) -> Res<Info> {
-        let r = self.call(TDS, "<tds:GetDeviceInformation/>")?;
+        let r = self.careful(For::Settings, || self.call(TDS, "<tds:GetDeviceInformation/>"))?;
         let g = |k: &str| r.str(k).to_string();
         Ok(Info { maker: g("Manufacturer"), model: g("Model"), firmware: g("FirmwareVersion"), serial: g("SerialNumber") })
     }
 
     pub fn channels(&self) -> Res<Vec<Channel>> {
+        self.careful(For::Settings, || self.read_channels())
+    }
+
+    fn read_channels(&self) -> Res<Vec<Channel>> {
         let mut out: Vec<Channel> = vec![];
         let mut add = |p: &El, vs: Option<&El>, ve: Option<&El>| {
             let (Some(vs), Some(ve)) = (vs, ve) else { return };
@@ -443,7 +559,7 @@ impl Camera {
         let new = self.call(TR2, "<tr2:GetProfiles><tr2:Type>All</tr2:Type></tr2:GetProfiles>");
         match new {
             Ok(r) => r.all("Profiles").for_each(|p| add(p, p.at("Configurations/VideoSource"), p.at("Configurations/VideoEncoder"))),
-            Err(e @ Fail::Login(_)) => return Err(e),
+            Err(e @ (Fail::Login(_) | Fail::Cut(_))) => return Err(e),
             Err(_) => self.call(TRT, "<trt:GetProfiles/>")?.all("Profiles").for_each(|p| add(p, p.at("VideoSourceConfiguration"), p.at("VideoEncoderConfiguration"))),
         }
         out.iter_mut().for_each(|c| c.streams.sort_by_key(|s| std::cmp::Reverse(s.w * s.h)));
@@ -452,10 +568,24 @@ impl Camera {
 
     /// Port and path of a video stream.
     pub fn stream(&self, profile: &str) -> Res<(u16, String)> {
+        if let Some(d) = self.doors.lock().unwrap().get(profile) {
+            return Ok(d.clone());
+        }
+        let d = self.careful(For::Settings, || self.read_stream(profile))?;
+        self.doors.lock().unwrap().insert(profile.into(), d.clone());
+        Ok(d)
+    }
+
+    /// Ask for the address again next time. True when there was one to forget.
+    pub(crate) fn forget_stream(&self, profile: &str) -> bool {
+        self.doors.lock().unwrap().remove(profile).is_some()
+    }
+
+    fn read_stream(&self, profile: &str) -> Res<(u16, String)> {
         let t = escape(profile);
         let uri = match self.call(TR2, &format!("<tr2:GetStreamUri><tr2:Protocol>RTSP</tr2:Protocol><tr2:ProfileToken>{t}</tr2:ProfileToken></tr2:GetStreamUri>")) {
             Ok(r) => r.str("Uri").to_string(),
-            Err(e @ (Fail::Login(_) | Fail::Offline(_))) => return Err(e),
+            Err(e @ (Fail::Login(_) | Fail::Offline(_) | Fail::Cut(_))) => return Err(e),
             Err(_) => self.call(TRT, &format!("<trt:GetStreamUri><trt:StreamSetup><tt:Stream>RTP-Unicast</tt:Stream><tt:Transport><tt:Protocol>RTSP</tt:Protocol></tt:Transport></trt:StreamSetup><trt:ProfileToken>{t}</trt:ProfileToken></trt:GetStreamUri>"))?
                 .str("MediaUri/Uri").to_string(),
         };
@@ -468,8 +598,8 @@ impl Camera {
     /// Current picture settings and what values are allowed.
     pub fn picture(&self, source: &str) -> Res<(El, El)> {
         let t = format!("<timg:VideoSourceToken>{}</timg:VideoSourceToken>", escape(source));
-        let s = self.call(TIMG, &format!("<timg:GetImagingSettings>{t}</timg:GetImagingSettings>"))?;
-        let o = self.call(TIMG, &format!("<timg:GetOptions>{t}</timg:GetOptions>"))?;
+        let s = self.ask(TIMG, &format!("<timg:GetImagingSettings>{t}</timg:GetImagingSettings>"))?;
+        let o = self.ask(TIMG, &format!("<timg:GetOptions>{t}</timg:GetOptions>"))?;
         match (s.at("ImagingSettings"), o.at("ImagingOptions")) {
             (Some(s), Some(o)) => Ok((s.clone(), o.clone())),
             _ => Err(Fail::Unsupported("This device does not offer picture settings.".into())),
@@ -479,16 +609,16 @@ impl Camera {
     /// Sends only the parts that changed, so nothing else on the camera is touched.
     pub fn set_picture(&self, source: &str, parts: &[El]) -> Res<()> {
         let inner: String = parts.iter().map(El::write).collect();
-        self.call(TIMG, &format!("<timg:SetImagingSettings><timg:VideoSourceToken>{}</timg:VideoSourceToken><timg:ImagingSettings>{inner}</timg:ImagingSettings><timg:ForcePersistence>true</timg:ForcePersistence></timg:SetImagingSettings>", escape(source))).map(|_| ())
+        self.ask(TIMG, &format!("<timg:SetImagingSettings><timg:VideoSourceToken>{}</timg:VideoSourceToken><timg:ImagingSettings>{inner}</timg:ImagingSettings><timg:ForcePersistence>true</timg:ForcePersistence></timg:SetImagingSettings>", escape(source))).map(|_| ())
     }
 
     pub fn encoder(&self, id: &str) -> Res<(El, Vec<Codec>)> {
         let t = format!("<tr2:ConfigurationToken>{}</tr2:ConfigurationToken>", escape(id));
-        let r = self.call(TR2, &format!("<tr2:GetVideoEncoderConfigurations>{t}</tr2:GetVideoEncoderConfigurations>"))?;
+        let r = self.ask(TR2, &format!("<tr2:GetVideoEncoderConfigurations>{t}</tr2:GetVideoEncoderConfigurations>"))?;
         let mut cfg = r.all("Configurations").find(|c| c.attr("token") == id).cloned()
             .ok_or_else(|| Fail::Unsupported("This device did not report its video settings.".into()))?;
         cfg.name = "Configuration".into();
-        let o = self.call(TR2, &format!("<tr2:GetVideoEncoderConfigurationOptions>{t}</tr2:GetVideoEncoderConfigurationOptions>"))?;
+        let o = self.ask(TR2, &format!("<tr2:GetVideoEncoderConfigurationOptions>{t}</tr2:GetVideoEncoderConfigurationOptions>"))?;
         let codecs = o.all("Options").map(|e| {
             let mut sizes: Vec<_> = e.all("ResolutionsAvailable").map(|s| (s.num("Width") as u32, s.num("Height") as u32)).collect();
             sizes.sort_by_key(|s| std::cmp::Reverse((s.0 * s.1, s.0)));
@@ -503,21 +633,21 @@ impl Camera {
     }
 
     pub fn set_encoder(&self, cfg: &El) -> Res<()> {
-        self.call(TR2, &format!("<tr2:SetVideoEncoderConfiguration>{}</tr2:SetVideoEncoderConfiguration>", cfg.write())).map(|_| ())
+        self.ask(TR2, &format!("<tr2:SetVideoEncoderConfiguration>{}</tr2:SetVideoEncoderConfiguration>", cfg.write())).map(|_| ())
     }
 
     /// Text drawn on the picture by the camera.
     pub fn texts(&self, vsc: &str) -> Res<Vec<El>> {
-        let r = self.call(TR2, &format!("<tr2:GetOSDs><tr2:ConfigurationToken>{}</tr2:ConfigurationToken></tr2:GetOSDs>", escape(vsc)))?;
+        let r = self.ask(TR2, &format!("<tr2:GetOSDs><tr2:ConfigurationToken>{}</tr2:ConfigurationToken></tr2:GetOSDs>", escape(vsc)))?;
         Ok(r.all("OSDs").filter(|o| o.str("Type") == "Text").cloned().map(|mut o| { o.name = "OSD".into(); o }).collect())
     }
 
     pub fn set_text(&self, osd: &El) -> Res<()> {
-        self.call(TR2, &format!("<tr2:SetOSD>{}</tr2:SetOSD>", osd.write())).map(|_| ())
+        self.ask(TR2, &format!("<tr2:SetOSD>{}</tr2:SetOSD>", osd.write())).map(|_| ())
     }
 
     pub fn network(&self) -> Res<Network> {
-        let r = self.call(TDS, "<tds:GetNetworkInterfaces/>")?;
+        let r = self.ask(TDS, "<tds:GetNetworkInterfaces/>")?;
         let read = |f: &El| {
             let c = f.at("IPv4/Config")?;
             let dhcp = c.str("DHCP") == "true";
@@ -528,22 +658,23 @@ impl Camera {
         let all: Vec<Network> = r.all("NetworkInterfaces").filter_map(read).collect();
         let mut n = all.iter().find(|n| n.ip == self.host).or(all.first()).cloned()
             .ok_or_else(|| Fail::Unsupported("This device did not report its network settings.".into()))?;
-        n.gateway = self.call(TDS, "<tds:GetNetworkDefaultGateway/>")?.str("NetworkGateway/IPv4Address").into();
-        n.dns = self.call(TDS, "<tds:GetDNS/>")?.deep("IPv4Address").iter().map(|e| e.text.clone()).filter(|s| !s.is_empty()).collect();
+        n.gateway = self.ask(TDS, "<tds:GetNetworkDefaultGateway/>")?.str("NetworkGateway/IPv4Address").into();
+        n.dns = self.ask(TDS, "<tds:GetDNS/>")?.deep("IPv4Address").iter().map(|e| e.text.clone()).filter(|s| !s.is_empty()).collect();
         Ok(n)
     }
 
     /// Router and DNS go first, because the connection drops once the address changes.
     /// Returns true when the device says it must restart.
     pub fn set_network(&self, n: &Network) -> Res<bool> {
+        self.prove()?;
         let mut manual = String::new();
         if !n.dhcp {
             if !n.gateway.is_empty() {
-                self.call(TDS, &format!("<tds:SetNetworkDefaultGateway><tds:IPv4Address>{}</tds:IPv4Address></tds:SetNetworkDefaultGateway>", escape(&n.gateway)))?;
+                self.ask(TDS, &format!("<tds:SetNetworkDefaultGateway><tds:IPv4Address>{}</tds:IPv4Address></tds:SetNetworkDefaultGateway>", escape(&n.gateway)))?;
             }
             if !n.dns.is_empty() {
                 let d: String = n.dns.iter().map(|x| format!("<tds:DNSManual><tt:Type>IPv4</tt:Type><tt:IPv4Address>{}</tt:IPv4Address></tds:DNSManual>", escape(x))).collect();
-                self.call(TDS, &format!("<tds:SetDNS><tds:FromDHCP>false</tds:FromDHCP>{d}</tds:SetDNS>"))?;
+                self.ask(TDS, &format!("<tds:SetDNS><tds:FromDHCP>false</tds:FromDHCP>{d}</tds:SetDNS>"))?;
             }
             manual = format!("<tt:Manual><tt:Address>{}</tt:Address><tt:PrefixLength>{}</tt:PrefixLength></tt:Manual>", escape(&n.ip), n.prefix);
         }
@@ -551,16 +682,17 @@ impl Camera {
         match r {
             Ok(r) => Ok(r.str("RebootNeeded") == "true"),
             Err(Fail::Offline(_)) => Ok(false), // it moved before it could answer
+            Err(Fail::Login(_)) => Err(Self::not_allowed()),
             Err(e) => Err(e),
         }
     }
 
     pub fn clock(&self) -> Res<Clock> {
-        let r = self.call(TDS, "<tds:GetSystemDateAndTime/>")?;
+        let r = self.ask(TDS, "<tds:GetSystemDateAndTime/>")?;
         let g = |p: &str| r.str(&format!("SystemDateAndTime/{p}")).to_string();
-        let server = match self.call(TDS, "<tds:GetNTP/>") {
+        let server = match self.ask(TDS, "<tds:GetNTP/>") {
             Ok(n) => n.at("NTPInformation/NTPManual").map(|m| if m.str("DNSname").is_empty() { m.str("IPv4Address") } else { m.str("DNSname") }.to_string()).unwrap_or_default(),
-            Err(e @ (Fail::Login(_) | Fail::Offline(_))) => return Err(e),
+            Err(e @ (Fail::Login(_) | Fail::Offline(_) | Fail::Cut(_))) => return Err(e),
             Err(_) => String::new(),
         };
         Ok(Clock { utc: utc(&r), auto: g("DateTimeType") == "NTP", zone: g("TimeZone/TZ"), dst: g("DaylightSavings") == "true", server })
@@ -571,14 +703,14 @@ impl Camera {
         let mut when = String::new();
         if c.auto {
             let (kind, el) = if c.server.parse::<std::net::Ipv4Addr>().is_ok() { ("IPv4", "IPv4Address") } else { ("DNS", "DNSname") };
-            self.call(TDS, &format!("<tds:SetNTP><tds:FromDHCP>false</tds:FromDHCP><tds:NTPManual><tt:Type>{kind}</tt:Type><tt:{el}>{}</tt:{el}></tds:NTPManual></tds:SetNTP>", escape(&c.server)))?;
+            self.ask(TDS, &format!("<tds:SetNTP><tds:FromDHCP>false</tds:FromDHCP><tds:NTPManual><tt:Type>{kind}</tt:Type><tt:{el}>{}</tt:{el}></tds:NTPManual></tds:SetNTP>", escape(&c.server)))?;
         }
         let zone = if c.zone.is_empty() { String::new() } else { format!("<tds:TimeZone><tt:TZ>{}</tt:TZ></tds:TimeZone>", escape(&c.zone)) };
         if !c.auto {
             let (y, mo, d, h, mi, s) = date(now());
             when = format!("<tds:UTCDateTime><tt:Time><tt:Hour>{h}</tt:Hour><tt:Minute>{mi}</tt:Minute><tt:Second>{s}</tt:Second></tt:Time><tt:Date><tt:Year>{y}</tt:Year><tt:Month>{mo}</tt:Month><tt:Day>{d}</tt:Day></tt:Date></tds:UTCDateTime>");
         }
-        self.call(TDS, &format!("<tds:SetSystemDateAndTime><tds:DateTimeType>{}</tds:DateTimeType><tds:DaylightSavings>{}</tds:DaylightSavings>{zone}{when}</tds:SetSystemDateAndTime>", if c.auto { "NTP" } else { "Manual" }, c.dst)).map(|_| ())
+        self.ask(TDS, &format!("<tds:SetSystemDateAndTime><tds:DateTimeType>{}</tds:DateTimeType><tds:DaylightSavings>{}</tds:DaylightSavings>{zone}{when}</tds:SetSystemDateAndTime>", if c.auto { "NTP" } else { "Manual" }, c.dst)).map(|_| ())
     }
 
     /// A device to watch without asking for its settings, such as a recorder from an invite.
@@ -602,11 +734,27 @@ impl Camera {
     }
 
     fn get_from(&self, path: &str, private: bool) -> Res<String> {
+        let page = path.split(['?', '&']).next().unwrap_or("").to_string();
+        let turn = self.web_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut turn = Some(turn);
+        // Just accepted for the settings: a refusal here is about the web page, or about this one thing. Asked only now, because waiting takes time.
+        self.prove()?;
+        let sure = {
+            let l = self.login.lock().unwrap();
+            // Every refused try counts on the recorder. Two different ones are enough to know that its web page never takes this login.
+            if l.barred.contains(&page) || !l.web_works && l.barred.len() >= 2 {
+                return Err(Self::not_allowed());
+            }
+            if l.web_works {
+                turn = None;
+            }
+            l.proven(For::Settings)
+        };
         let wait = Duration::from_secs(10);
         // Some recorders show their settings on http, but also have an encrypted door. Prefer that one.
         let mut ports = vec![];
         for p in self.web().into_iter().chain([(self.base.port, self.base.tls)].into_iter().filter(|p| p.1)).chain([(443, true), (self.base.port, self.base.tls), (80, false)]) {
-            if !ports.contains(&p) && (p.1 || !private && self.trust.encrypted(443) != Some(true)) {
+            if !ports.contains(&p) && (p.1 || !private && !self.base.tls && self.trust.encrypted(443) != Some(true)) {
                 ports.push(p);
             }
         }
@@ -617,12 +765,23 @@ impl Camera {
             }
             match self.get_on(path, port, tls, wait) {
                 Err(e @ Fail::Offline(_)) => last = e,
+                Err(e @ Fail::Cut(_)) => return Err(e),
+                Err(Fail::Login(_)) if sure => {
+                    self.login.lock().unwrap().barred.insert(page);
+                    crate::log("the web page of the device does not take this login");
+                    return Err(Self::not_allowed());
+                }
                 r => {
                     let _ = self.web.set((port, tls));
+                    self.login.lock().unwrap().web_works |= r.is_ok();
                     return r;
                 }
             }
         }
+        if private && !self.base.tls && is_open(&self.host, self.base.port, 700) {
+            return Err(Fail::Other("This recorder has no encrypted web page, so the app does not send it a new password. Switch on HTTPS in the network menu of the recorder, then try again.".into()));
+        }
+        drop(turn);
         Err(last)
     }
 
@@ -640,7 +799,8 @@ impl Camera {
     }
 
     pub fn restart(&self) -> Res<()> {
-        self.once(TDS, "<tds:SystemReboot/>", 8).map(|_| ())
+        self.prove()?;
+        self.once(TDS, "<tds:SystemReboot/>", 8).map(|_| ()).map_err(|e| if let Fail::Login(_) = e { Self::not_allowed() } else { e })
     }
 
     pub fn login(&self) -> (&str, &str) {

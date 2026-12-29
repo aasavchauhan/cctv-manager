@@ -16,8 +16,10 @@ pub enum Fail {
     Login(String),
     /// The device does not have this feature.
     Unsupported(String),
-    /// The connection broke or nothing answered.
+    /// The connection broke or nothing answered. No login was on its way, so asking again is harmless.
     Offline(String),
+    /// The line broke after the login was sent. Some devices do that instead of refusing it, so asking again may count as one more wrong password.
+    Cut(String),
     /// Another device answers, or the device has a new certificate. No login was sent.
     Changed(String),
     /// Anything else the device said.
@@ -27,7 +29,7 @@ pub enum Fail {
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            Fail::Login(s) | Fail::Unsupported(s) | Fail::Offline(s) | Fail::Changed(s) | Fail::Other(s) => f.write_str(s),
+            Fail::Login(s) | Fail::Unsupported(s) | Fail::Offline(s) | Fail::Cut(s) | Fail::Changed(s) | Fail::Other(s) => f.write_str(s),
         }
     }
 }
@@ -111,6 +113,33 @@ fn tls_config(known: Option<(Trust, u16)>) -> (ClientConfig, Arc<SameAsBefore>) 
     (c, check)
 }
 
+/// Reads until a fixed moment. The limit of the socket counts for each byte again, so somebody who sends one byte per second could hold the app for hours.
+struct Until<'a> {
+    s: &'a mut TcpStream,
+    each: Duration,
+    end: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.s.set_read_timeout(Some(left.min(self.each)))?;
+        self.s.read(b)
+    }
+}
+
+impl Write for Until<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.s.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.s.flush()
+    }
+}
+
 pub enum Conn {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
@@ -143,13 +172,15 @@ impl Conn {
         let (config, check) = tls_config(trust.map(|t| (t.clone(), port)));
         let c = ClientConnection::new(Arc::new(config), name).map_err(io::Error::other)?;
         let mut t = StreamOwned::new(c, s);
+        let end = Instant::now() + timeout * 3;
         while t.conn.is_handshaking() {
-            if let Err(e) = t.conn.complete_io(&mut t.sock) {
+            if let Err(e) = t.conn.complete_io(&mut Until { s: &mut t.sock, each: timeout, end }) {
                 // Not a broken line, but a certificate that was looked at and turned down.
                 let refused = check.mark().is_some() && e.get_ref().and_then(|r| r.downcast_ref::<rustls::Error>()).is_some_and(|r| matches!(r, rustls::Error::General(_) | rustls::Error::InvalidCertificate(_)));
                 return Err(if refused { io::Error::other(Changed) } else { e });
             }
         }
+        t.sock.set_read_timeout(Some(timeout))?;
         if let Some(k) = trust {
             k.remember(port, &check.seen.lock().unwrap());
         }
@@ -186,6 +217,11 @@ impl Write for Conn {
             Conn::Tls(t) => t.flush(),
         }
     }
+}
+
+/// Is the device at this address the one that `trust` remembers? Compares the certificate and sends no login.
+pub fn same_device(trust: &Trust, host: &str) -> bool {
+    trust.sealed_port().is_some_and(|p| Conn::to(trust, host, p, true, Duration::from_secs(4)).is_ok())
 }
 
 /// Status code, headers (names in lower case) and body of a web or RTSP reply.
@@ -247,6 +283,9 @@ pub fn read_reply(c: &mut Conn, buf: &mut Vec<u8>, limit: Duration) -> io::Resul
             let i = loop {
                 if let Some(i) = buf.windows(2).position(|w| w == b"\r\n") {
                     break i;
+                }
+                if buf.len() > 4096 {
+                    return Err(io::ErrorKind::InvalidData.into()); // this line only holds a number
                 }
                 if fill(c, buf)? == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());

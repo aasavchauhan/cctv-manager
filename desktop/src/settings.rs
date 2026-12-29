@@ -94,6 +94,10 @@ impl Setup {
     pub fn pause(&mut self) {
         self.preview = None;
     }
+    /// Loads everything again. For when work in the background broke.
+    pub fn broke(&mut self) {
+        self.forget();
+    }
     fn forget(&mut self) {
         *self = Setup { dev: self.dev, ch: self.ch, tab: self.tab, turn: self.turn + 1, ..Default::default() };
     }
@@ -129,6 +133,18 @@ impl NetForm {
     }
 }
 
+/// Cameras write their time zone the wrong way round: "IST-5:30" is UTC+5:30. None for rules that are more than that.
+fn zone_text(z: &str) -> Option<String> {
+    let at = z.find(['+', '-']).or(z.find(|c: char| c.is_ascii_digit()))?;
+    let (sign, n) = match z.as_bytes()[at] { b'-' => ('+', &z[at + 1..]), b'+' => ('-', &z[at + 1..]), _ => ('-', &z[at..]) };
+    let mut p = n.split(':').map(|x| x.parse::<u32>());
+    let (h, m) = (p.next()?.ok()?, p.next().unwrap_or(Ok(0)).ok()?);
+    if h > 14 || m > 59 || p.any(|x| x != Ok(0)) {
+        return None;
+    }
+    Some(if (h, m) == (0, 0) { "UTC".into() } else { format!("UTC{sign}{h}:{m:02}") })
+}
+
 /// "3 min 20 s ahead" and similar.
 pub fn gap_text(g: i64) -> String {
     let s = g.unsigned_abs();
@@ -156,7 +172,20 @@ impl App {
         });
     }
 
+    /// The window that asked "Change?" stays open while the page goes on. Meanwhile the camera may be gone, and the page may show another one.
+    fn still_there(&mut self, id: u64) -> bool {
+        let ok = self.setup.dev == Some(id) && self.dev(id).is_some_and(|d| d.cam.is_some());
+        if !ok {
+            self.note("This camera does not answer right now. Nothing was changed.", true);
+        }
+        ok
+    }
+
     fn save_job(&mut self, text: &'static str, work: impl FnOnce(&Camera, &str, &str) -> Res<()> + Send + 'static, after: impl FnOnce(&mut App) + Send + 'static) {
+        let Some(id) = self.setup.dev.filter(|_| !self.setup.saving) else { return };
+        if !self.still_there(id) {
+            return;
+        }
         self.setup.saving = true;
         self.cam_job(work, move |a, r| {
             a.setup.saving = false;
@@ -217,7 +246,7 @@ impl App {
             banner(ui, "Settings are locked because you are away from this camera's network. A mistake from far away could make the camera unreachable. You can still watch it in Live view.");
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (t, name) in [(Tab::Picture, "Picture"), (Tab::Video, "Video quality"), (Tab::Text, "Text on video"), (Tab::Network, "Network"), (Tab::Clock, "Date and time"), (Tab::Device, "Device")] {
                 if ui.selectable_label(self.setup.tab == t, name).clicked() {
                     self.setup.tab = t;
@@ -505,7 +534,7 @@ impl App {
                 n += 1;
                 ui.label(format!("Text {n}"));
                 let mut t = e.str("TextString/PlainText").to_string();
-                if ui.add(TextEdit::singleline(&mut t).char_limit(60).desired_width(320.0).margin(egui::vec2(8.0, 7.0))).changed() {
+                if ui.add(field(TextEdit::singleline(&mut t).char_limit(60).desired_width(320.0))).changed() {
                     put(e.at_mut("TextString").unwrap(), "PlainText", t);
                 }
             } else {
@@ -543,7 +572,7 @@ impl App {
                 let [d1, d2] = &mut f.dns;
                 for (name, v) in [("IP address", &mut f.ip), ("Subnet mask", &mut f.mask), ("Router (gateway)", &mut f.gateway), ("DNS 1", d1), ("DNS 2", d2)] {
                     ui.label(name);
-                    ui.add(TextEdit::singleline(v).desired_width(200.0).margin(egui::vec2(8.0, 7.0)));
+                    ui.add(field(TextEdit::singleline(v).desired_width(200.0)));
                     ui.end_row();
                 }
             });
@@ -572,6 +601,9 @@ impl App {
     }
 
     fn save_network(&mut self, id: u64, n: Network, old: Network) {
+        if !self.still_there(id) {
+            return;
+        }
         self.setup.saving = true;
         let to = n.clone();
         self.cam_job(move |c, _, _| {
@@ -627,18 +659,21 @@ impl App {
         if let Some(g) = f.gap {
             ui.label(RichText::new(gap_text(g)).size(16.0).color(if g.abs() < 30 { good() } else { warn() }));
         }
-        if !f.first.zone.is_empty() {
-            ui.label(muted(format!("Time zone on the camera: {}", f.first.zone)));
+        if let Some(z) = zone_text(&f.first.zone) {
+            ui.label(muted(format!("Time zone on the camera: {z}")));
         }
         ui.add_space(8.0);
         if ui.add_enabled(!saving, primary("Set to this PC's time")).clicked() {
             send = Some(Clock { auto: false, ..f.first.clone() });
         }
+        if f.first.auto {
+            ui.label(muted("This also turns the automatic time off."));
+        }
         ui.add_space(12.0);
         ui.checkbox(&mut f.auto, "Keep the time correct automatically from the internet");
         ui.add_enabled_ui(f.auto, |ui| ui.horizontal(|ui| {
             ui.label("Time server");
-            ui.add(TextEdit::singleline(&mut f.server).desired_width(200.0).margin(egui::vec2(8.0, 7.0)));
+            ui.add(field(TextEdit::singleline(&mut f.server).desired_width(200.0)));
         }));
         let name = f.server.trim();
         let good = !name.is_empty() && name.len() < 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
@@ -673,6 +708,9 @@ impl App {
             }
             if ui.button("Restart").clicked() {
                 self.ask("Restart this device?", format!("{} will be off for about a minute. Nothing is recorded during that time.", d.title()), "Restart", move |a| {
+                    if !a.still_there(id) {
+                        return;
+                    }
                     a.save_job("Restarting. It comes back in about a minute.", |c, _, _| c.restart(), move |a| {
                         a.live.drop_device(id);
                         a.setup.preview = None;
@@ -768,6 +806,8 @@ mod tests {
 
     #[test]
     fn clock_wording() {
+        assert_eq!(["IST-5:30", "CST-8:00:00", "GMT0", "EST+5", "UTC+03:00"].map(|z| zone_text(z).unwrap()), ["UTC+5:30", "UTC+8:00", "UTC", "UTC-5:00", "UTC-3:00"]);
+        assert!(["CET-1CEST,M3.5.0,M10.5.0/3", "", "India"].iter().all(|z| zone_text(z).is_none()));
         assert_eq!(gap_text(1), "The clock is correct.");
         assert_eq!(gap_text(-754), "The clock is 12 min 34 s behind this PC.");
         assert_eq!(gap_text(7260), "The clock is 2 h 1 min ahead of this PC.");

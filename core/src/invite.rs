@@ -91,7 +91,7 @@ fn unpack(s: &str) -> Option<String> {
 }
 
 /// Only addresses inside a home or a VPN. A link from a stranger must not make the app call a server on the internet.
-fn at_home(host: &str) -> bool {
+pub(crate) fn at_home(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xC0 == 64))
 }
 
@@ -110,18 +110,24 @@ impl Invite {
 
     /// Find an invite in a link, or in a whole message around it.
     pub fn read(text: &str) -> Option<Invite> {
-        let at = text.find(['#']).map(|i| i + 1).or_else(|| text.find("d=").map(|i| i + 2))?;
-        let all: String = text[at..].chars().take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(20_000).collect();
+        // The message around the link may hold other # signs, such as "for house #2".
+        let places = text.match_indices('#').map(|m| m.0 + 1).chain(text.match_indices("d=").map(|m| m.0 + 2)).take(20);
+        places.filter_map(|at| Self::read_at(&text[at..])).next()
+    }
+
+    fn read_at(text: &str) -> Option<Invite> {
+        let all: String = text.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(20_000).collect();
         let (open, sealed) = all.split_once('.').unwrap_or((&all, ""));
         let o: Value = serde_json::from_slice(&B64.decode(open).ok()?).ok()?;
-        let s = |k: &str| o[k].as_str().map(|s| s.chars().take(80).collect::<String>());
+        let clean = |s: &str, most: usize| s.chars().filter(|c| !c.is_control()).take(most).collect::<String>();
+        let s = |k: &str| o[k].as_str().map(|s| clean(s, 80));
         let n = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
         let names = o["c"].as_array()?;
         // The first version kept names, numbers and sizes apart.
         let first = o["v"] == 1;
         let cameras: Vec<Seat> = names.iter().take(64).enumerate().map(|(i, c)| {
             let (name, number, size) = if first { (c, &o["k"][i], (&o["s"][i][0], &o["s"][i][1])) } else { (&c[1], &c[0], (&c[2], &c[3])) };
-            Some(Seat { number: n(number).filter(|x| (1..=256).contains(x))?, name: name.as_str()?.chars().take(60).collect(), w: n(size.0)?.min(20_000), h: n(size.1)?.min(20_000) })
+            Some(Seat { number: n(number).filter(|x| (1..=256).contains(x))?, name: clean(name.as_str()?, 60), w: n(size.0)?.min(20_000), h: n(size.1)?.min(20_000) })
         }).collect::<Option<_>>()?;
         let (port, rtsp) = (u16::try_from(n(&o["p"])?).ok()?, u16::try_from(n(&o["r"])?).ok()?);
         let trust = Trust::default();
@@ -134,7 +140,9 @@ impl Invite {
         }
         let i = Invite { name: s("n")?, host: s("h")?, port, tls: o["t"].as_bool()?, rtsp, user: s("u")?, to: s("m").unwrap_or_default(), cameras, trust: trust.text(), digits: if first { 6 } else { 8 },
             sealed: if first { o["w"].as_str()?.into() } else { sealed.into() }, head: open.into() };
-        Some(i).filter(|i| !i.cameras.is_empty() && !i.sealed.is_empty() && at_home(&i.host))
+        // The user name goes into a header line of every request. The app itself only makes names like cm_mom7.
+        let plain = |u: &str| !u.is_empty() && u.chars().all(|c| c.is_ascii_alphanumeric() || "_-.@".contains(c));
+        Some(i).filter(|i| plain(&i.user) && !i.cameras.is_empty() && !i.sealed.is_empty() && at_home(&i.host))
     }
 
     /// Gives the password, or nothing when the code is wrong.
@@ -177,6 +185,9 @@ mod tests {
         assert_eq!(r.open(&format!("{} {}", code[..4].to_lowercase(), &code[4..])).unwrap(), "Abcd-1234");
         assert!(r.open("AAAAAAAA").is_err());
         assert_eq!(Invite::read(&link.replace(PAGE, "cctvmanager://join?d=")).unwrap(), r);
+        assert_eq!(Invite::read(&format!("This invite is only for Mom #2, code d=5:\n{link}")).unwrap(), r);
+        let trick = Invite { user: "cm_mom7\r\nX-More: 1".into(), to: "Mom\r\n".into(), ..sample() };
+        assert_eq!(Invite::read(&trick.link("x", &code)), None, "a user name goes into a header line");
         // Somebody points the invite at another address.
         let (open, sealed) = link.strip_prefix(PAGE).unwrap().split_once('.').unwrap();
         let text = String::from_utf8(B64.decode(open).unwrap()).unwrap();

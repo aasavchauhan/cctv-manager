@@ -205,6 +205,7 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
             let up = find::answering(ips.iter().enumerate().map(|(i, ip)| (i as u64, ip.clone(), String::new())).collect());
             json!(ips.iter().enumerate().map(|(i, ip)| json!({"ip": ip, "up": up.contains(&(i as u64)), "near": find::nearby(ip.split(':').next().unwrap_or(""))})).collect::<Vec<_>>())
         }
+        "same" => json!(camcore::net::same_device(&trust(a), text(a, "ip"))),
         "connect" => {
             let c = Camera::connect(text(a, "ip"), text(a, "xaddr"), text(a, "user"), text(a, "pass"), &trust(a))?;
             let (i, ch) = std::thread::scope(|t| {
@@ -217,8 +218,7 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
                 "channels": ch.iter().map(|c| json!({"source": c.source, "vsc": c.vsc, "streams": c.streams.iter().map(|s| json!({"profile": s.profile, "encoder": s.encoder, "w": s.w, "h": s.h})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
         }
         "join" => join(a)?,
-        "members" => json!(family::members(&*cam(a)?)?.iter().map(|m| json!({"name": m.name, "memo": m.memo, "admin": m.admin, "online": m.online})).collect::<Vec<_>>()),
-        "logins" => json!(family::logins(&*cam(a)?, text(a, "from"), text(a, "to"))?.iter().map(|l| json!({"user": l.user, "time": l.time})).collect::<Vec<_>>()),
+        "members" => json!(family::members(&*cam(a)?)?.iter().map(|m| json!({"name": m.name, "memo": m.memo, "admin": m.admin})).collect::<Vec<_>>()),
         "invite" => {
             let c = cam(a)?;
             let (user, pass) = family::invite(&c, text(a, "name"))?;
@@ -229,7 +229,10 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
             let num = |k: &str| a[k].as_u64().unwrap_or(0) as u16;
             let i = Invite { name: text(a, "name").into(), host: text(a, "ip").into(), port: num("port"), tls: a["tls"].as_bool().unwrap_or(true), rtsp: num("rtsp"), user: text(a, "user").into(), to: text(a, "to").into(), trust: text(a, "trust").into(),
                 cameras: a["cameras"].as_array().into_iter().flatten().map(|c| { let n = |k: &str| c[k].as_u64().unwrap_or(0) as u32; Seat { number: n("number"), name: text(c, "name").into(), w: n("w"), h: n("h") } }).collect(), ..Default::default() };
-            // Codes of the first version had 6 digits.
+            // A new link with a longer code would hold the same password as the old link, so it would not lock that one.
+            if text(a, "code").len() == 6 {
+                return Err(Fail::Other("This invite was made with an older version. Remove this person and invite them again.".into()));
+            }
             let code = Some(text(a, "code").to_string()).filter(|c| c.len() == 8).unwrap_or_else(invite::new_code);
             json!({"link": i.link(text(a, "pass"), &code), "code": code})
         }
@@ -304,7 +307,7 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
     })
 }
 
-/// The answer, or {"error": "...", "kind": "login" | "offline" | "unsupported" | "changed" | "other"}.
+/// The answer, or {"error": "...", "kind": "login" | "offline" | "cut" | "unsupported" | "changed" | "other"}.
 pub fn answer(op: &str, args: &str) -> String {
     let a = serde_json::from_str(args).unwrap_or(Value::Null);
     let began = Instant::now();
@@ -315,7 +318,7 @@ pub fn answer(op: &str, args: &str) -> String {
     match r {
         Ok(v) => json!({ "ok": v }).to_string(),
         Err(e) => {
-            let kind = match e { Fail::Login(_) => "login", Fail::Offline(_) => "offline", Fail::Unsupported(_) => "unsupported", Fail::Changed(_) => "changed", Fail::Other(_) => "other" };
+            let kind = match e { Fail::Login(_) => "login", Fail::Offline(_) => "offline", Fail::Cut(_) => "cut", Fail::Unsupported(_) => "unsupported", Fail::Changed(_) => "changed", Fail::Other(_) => "other" };
             note(&format!("{op}: {e}"));
             json!({"error": e.to_string(), "kind": kind}).to_string()
         }

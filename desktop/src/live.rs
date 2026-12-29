@@ -1,10 +1,11 @@
 //! Live view: all cameras in a grid, or one camera in full quality with zoom.
 use crate::app::{App, Dev, Page, Status};
-use crate::home::{save_picture, still_file};
+use crate::home::{save_picture, still_file, write_picture};
 use crate::theme::*;
 use crate::onvif::Stream;
+use camcore::net::Fail;
 use crate::video::{fit, photo, Player, Recorder, Sound, State};
-use eframe::egui::{self, Align, Color32, ColorImage, Context, FontId, Layout, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, Vec2};
+use eframe::egui::{self, Align, Color32, ColorImage, Context, FontId, Layout, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +27,9 @@ pub struct Tile {
     last: Option<Arc<ColorImage>>,
     /// Where Home finds the last picture, and when it was saved.
     keep: Option<(PathBuf, Option<Instant>)>,
+    /// When the first picture came, for a soft start, and when the newest was drawn.
+    since: Option<Instant>,
+    drawn: Instant,
 }
 
 impl Tile {
@@ -33,7 +37,7 @@ impl Tile {
         let streams = &d.channels.get(ch)?.streams;
         let s = if big { streams.first()? } else { streams.last()? };
         let size = fit(true_width(s, streams.first()?), s.h, if big { (2560, 1440) } else { (960, 720) });
-        Some(Tile { player: Player::start(d.source(ch, big, from)?, size, ctx.clone()), tex: None, stand_in: None, last: None, keep: None })
+        Some(Tile { player: Player::start(d.source(ch, big, from)?, size, ctx.clone()), tex: None, stand_in: None, last: None, keep: None, since: None, drawn: Instant::now() })
     }
 
     pub fn start(d: &Dev, ch: usize, big: bool, ctx: &Context) -> Option<Tile> {
@@ -51,8 +55,13 @@ impl Tile {
             let img = Arc::new(img);
             match &mut self.tex {
                 Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
-                None => self.tex = Some(ctx.load_texture("video", img.clone(), TextureOptions::LINEAR)),
+                None => {
+                    self.tex = Some(ctx.load_texture("video", img.clone(), TextureOptions::LINEAR));
+                    // A still picture of the same view was there already, so there is nothing to fade in.
+                    self.since = (self.stand_in.is_none() && !still()).then(Instant::now);
+                }
             }
+            self.drawn = Instant::now();
             if let Some((file, at)) = self.keep.as_mut().filter(|k| k.1.is_none_or(|t| t.elapsed().as_secs() >= 20)) {
                 *at = Some(Instant::now());
                 save_picture(img.clone(), file.clone(), true, |_| {});
@@ -84,7 +93,10 @@ impl Tile {
             let s = t.size_vec2();
             inner = Rect::from_center_size(area.center(), s * (area.width() / s.x).min(area.height() / s.y));
             // Fades in, so that a wall of cameras does not flicker.
-            let seen = ui.ctx().animate_bool_with_time(egui::Id::new(("picture", t.id())), true, 0.25);
+            let seen = self.since.map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.24).min(1.0));
+            if seen < 1.0 {
+                ui.ctx().request_repaint();
+            }
             egui::Image::new((t.id(), inner.size())).uv(uv).corner_radius(8).tint(Color32::from_white_alpha((seen * 255.0) as u8)).paint_at(ui, inner);
         }
         let msg = match state {
@@ -116,12 +128,37 @@ pub struct Live {
     zoom: f32,
     center: Pos2,
     sound: Option<(Source, Sound)>,
+    /// The big picture from before the window was minimised.
+    before: Option<Source>,
 }
 
 impl Live {
     pub fn pause(&mut self) {
         self.tiles.clear();
         (self.big, self.sound) = (None, None);
+    }
+
+    pub fn sleep(&mut self) {
+        self.before = self.big.as_ref().map(|b| b.0);
+        self.pause();
+    }
+
+    pub fn woken(&mut self) -> Option<Source> {
+        self.before.take()
+    }
+
+    pub fn loud(&self) -> bool {
+        self.sound.is_some()
+    }
+
+    /// Something of this device is playing or being recorded.
+    pub fn uses(&self, id: u64) -> bool {
+        self.tiles.keys().chain(self.recs.keys()).chain(self.big.as_ref().map(|b| &b.0)).any(|k| k.0 == id)
+    }
+
+    pub fn forget(&mut self, id: u64) {
+        self.drop_device(id);
+        self.recs.retain(|k, _| k.0 != id);
     }
 
     pub fn watch(&mut self, d: &Dev) {
@@ -135,6 +172,10 @@ impl Live {
         let any = !self.recs.is_empty();
         self.recs.clear();
         any
+    }
+
+    pub fn records(&self) -> bool {
+        !self.recs.is_empty()
     }
 
     pub fn recording(&self) -> Vec<String> {
@@ -158,6 +199,7 @@ impl Live {
 pub fn file_name(name: &str, ext: &str) -> String {
     let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let (y, mo, d, h, mi, s) = local_now();
+    let clean: String = clean.chars().take(60).collect();
     format!("{} {y}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}.{ext}", clean.trim().trim_end_matches('.'))
 }
 
@@ -209,7 +251,15 @@ impl App {
         let Some((file, d)) = self.out_file(s, "jpg") else { return };
         let (Some(cam), Some(st)) = (d.cam, d.channels.get(s.1).and_then(|c| c.streams.first()).cloned()) else { return };
         self.note("Taking a photo...", false);
-        self.bg(move || photo(&cam, &st.profile, &file).map(|_| file), |a, r| match r {
+        // Some cameras give only a few videos at the same time, for example while one is being recorded. Then the picture on the screen is the photo.
+        let shown = self.live.big.as_ref().filter(|b| b.0 == s && b.1.drawn.elapsed().as_secs() < 3).and_then(|b| b.1.last());
+        self.bg(move || match photo(&cam, &st.profile, &file) {
+            Err(e) if !matches!(e, Fail::Login(_) | Fail::Changed(_)) && shown.is_some_and(|i| write_picture(&i, &file, false)) => {
+                crate::store::log(&format!("photo from the screen: {e}"));
+                Ok(file)
+            }
+            r => r.map(|_| file),
+        }, |a, r| match r {
             Ok(f) => a.note(format!("Photo saved: {}", short(&f)), false),
             Err(e) => {
                 crate::store::log(&format!("photo failed: {e}"));
@@ -225,10 +275,16 @@ impl App {
         let Some((file, d)) = self.out_file(s, "mkv") else { return };
         let (title, Some(cam), Some(st)) = (d.channel_title(s.1), d.cam.clone(), d.channels.get(s.1).and_then(|c| c.streams.first()).cloned()) else { return };
         let (tx, ctx) = self.sender();
+        let (mine, name) = (file.clone(), title.clone());
         let rec = Recorder::start(cam, st.profile, file, move |r| {
             let _ = tx.send(Box::new(move |a: &mut App| {
-                a.live.recs.remove(&s);
+                // Still in the list: nobody pressed Stop. A newer recording of the same camera stays.
+                let alone = a.live.recs.get(&s).is_some_and(|x| x.1.file == mine);
+                if alone {
+                    a.live.recs.remove(&s);
+                }
                 match r {
+                    Ok(f) if alone => a.note(format!("The recording of {name} stopped by itself. The part until now is saved: {}", short(&f)), true),
                     Ok(f) => a.note(format!("Recording saved: {}", short(&f)), false),
                     Err(e) => {
                         crate::store::log(&format!("recording failed: {e}"));
@@ -257,9 +313,11 @@ impl App {
         if self.live.sound.as_ref().is_some_and(|s| Some(s.0) != big) {
             self.live.sound = None;
         }
-        if self.live.sound.as_ref().is_some_and(|s| s.1.silent.load(std::sync::atomic::Ordering::Relaxed)) {
-            self.live.sound = None;
-            self.note("This camera has no sound.", false);
+        if let Some((_, s)) = self.live.sound.take_if(|s| s.1.silent.load(std::sync::atomic::Ordering::Relaxed)) {
+            match s.why.get() {
+                Some(why) => self.note(format!("No sound. {why}"), true),
+                None => self.note("This camera has no sound.", false),
+            }
         }
     }
 
@@ -285,6 +343,17 @@ impl App {
             self.live_bar(ui, &all);
             ui.add_space(8.0);
         }
+        if self.no_video && !self.full {
+            banner(ui, crate::video::MISSING);
+        }
+        if self.full && self.full_since.elapsed().as_secs_f32() < 4.0 {
+            // On top of the video, which is drawn later in this frame.
+            egui::Area::new("leave".into()).anchor(egui::Align2::CENTER_TOP, [0.0, 24.0]).order(egui::Order::Foreground).interactable(false).show(&self.ctx, |ui| {
+                ui.set_opacity((4.0 - self.full_since.elapsed().as_secs_f32()).clamp(0.0, 0.4) / 0.4);
+                egui::Frame::new().fill(Color32::from_black_alpha(190)).corner_radius(8).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| ui.add(egui::Label::new(RichText::new("Press Esc to leave full screen").color(Color32::WHITE)).extend()));
+            });
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.dialog.is_none() {
             if self.live.big.take().is_none() && self.full {
                 self.set_full(false);
@@ -299,9 +368,10 @@ impl App {
             let (t, m, b) = if !all.is_empty() { ("All cameras are hidden", "Choose what to show with the Cameras button above.", "") }
                 else if let Some(t) = &away { ("Your cameras are out of reach", t.as_str(), "") }
                 else if wait { ("Connecting to your cameras", "This takes a few seconds.", "") }
+                else if self.silent() { ("Your cameras are not answering", "Check their power and their cable. The app keeps trying by itself.", "Try again") }
                 else { ("Nothing to watch yet", "Sign in to a camera first.", "Go to Cameras") };
             if empty(ui, t, m, b) {
-                self.page = Page::Devices;
+                if b == "Try again" { self.retry(true) } else { self.page = Page::Devices }
             }
             return;
         }
@@ -327,9 +397,9 @@ impl App {
             if !r.double_clicked() {
                 self.live.big = Some((s, t));
             }
-            // Keep the small pictures fresh, so going back is instant.
+            // Keep the small pictures fresh, so going back is instant. Nobody sees them now, so once a second is enough.
             let ctx = self.ctx.clone();
-            self.live.tiles.values_mut().for_each(|t| { t.refresh(&ctx); });
+            self.live.tiles.values_mut().filter(|t| t.drawn.elapsed().as_secs() >= 1).for_each(|t| { t.refresh(&ctx); });
         } else {
             let mut open = None;
             for ((s, title, _), cell) in shown.iter().zip(grid(area, shown.len())) {
@@ -388,11 +458,13 @@ impl App {
                 if ui.button("Show all").clicked() {
                     self.live.big = None;
                 }
-                if ui.button(if self.live.sound.is_some() { "Sound off" } else { "Sound on" }).clicked() {
+                if ui.button(if self.live.sound.is_some() { "Turn sound off" } else { "Turn sound on" }).clicked() {
                     self.toggle_sound();
                 }
-                ui.label(muted("Scroll to zoom, drag to move"));
-            } else if !all.is_empty() {
+                if ui.available_width() > 720.0 {
+                    ui.label(muted("Scroll to zoom, drag to move"));
+                }
+            } else if !all.is_empty() && ui.available_width() > 760.0 {
                 ui.label(muted("Double-click a camera for full quality"));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -410,6 +482,7 @@ impl App {
                         self.pick_folder();
                         ui.close_menu();
                     }
+                    ui.label(muted("A video does not play? See the FAQs in Settings."));
                 });
                 if all.len() > 1 {
                     ui.menu_button("Cameras", |ui| {
@@ -426,7 +499,7 @@ impl App {
                 }
                 if let Some(s) = self.target() {
                     let on = self.live.recs.contains_key(&s);
-                    let b = egui::Button::new(if on { "Stop recording" } else { "Record" });
+                    let b = if on { egui::Button::new(RichText::new("Stop recording").color(Color32::WHITE)) } else { egui::Button::new("Record") };
                     if ui.add(if on { b.fill(Color32::from_rgb(156, 44, 44)) } else { b }).on_hover_text("Saves the selected camera in full quality").clicked() {
                         self.toggle_record(s);
                     }

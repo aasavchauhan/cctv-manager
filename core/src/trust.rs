@@ -75,12 +75,22 @@ impl Trust {
 
     /// Only the first sight counts. Later ones never replace it.
     pub(crate) fn remember(&self, port: u16, mark: &str) {
-        self.0.lock().unwrap().marks.entry(port).or_insert_with(|| mark.into());
+        let mut i = self.0.lock().unwrap();
+        let old = i.marks.entry(port).or_insert_with(|| mark.into());
+        // The same certificate, and this time its signature could be checked. From now on it always has to pass.
+        if old.strip_suffix('?') == Some(mark) {
+            *old = mark.into();
+        }
     }
 
     /// Whether this port was encrypted before. None: not seen yet.
     pub fn encrypted(&self, port: u16) -> Option<bool> {
         self.mark(port).map(|m| m != "plain")
+    }
+
+    /// Whether the device can prove that it is still the same one.
+    pub fn sealed(&self) -> bool {
+        self.sealed_port().is_some()
     }
 
     /// A port with a certificate, which proves that this is still the same device.
@@ -104,6 +114,15 @@ mod tests {
         assert_eq!(t.text(), format!("door https 443 /onvif/device_service\n443 {}\n554 plain", "a".repeat(64)));
         assert_eq!((t.encrypted(443), t.encrypted(554), t.sealed_port()), (Some(true), Some(false), Some(443)));
         assert_eq!(Trust::from_text(&t.text()).text(), t.text());
+        // Once the signature was good, "cannot be checked" is no excuse any more. The other way round never happens.
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let t = Trust::from_text(&format!("443 {a}?"));
+        t.remember(443, &b);
+        t.remember(443, &format!("{a}?"));
+        assert_eq!(t.text(), format!("443 {a}?"));
+        t.remember(443, &a);
+        t.remember(443, &format!("{a}?"));
+        assert_eq!(t.text(), format!("443 {a}"));
         assert_eq!(Trust::from_text("door https x /a\n443 zz\nhello\n99999 plain").text(), "");
     }
 }

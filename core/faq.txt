@@ -3,16 +3,22 @@
 Check that this device is on the same Wi-Fi or cable network as the cameras, and that the recorder is switched on. A guest Wi-Fi often keeps devices apart, so use the main one.
 
 Still nothing? You can type the address yourself. The recorder shows it in its own menu under Network, and your router has a list of devices. It looks like 192.168.0.100.
+
+A VPN on this device can hide the cameras, also one that blocks ads. Turn it off for a moment and search again.
 ? Which password do I need?
 The password of the recorder, not the one of your Wi-Fi. It is the same one you type on the screen that is connected to the recorder. The person who installed the cameras usually chose it.
 ? I do not know the password
 Ask the person who installed the cameras. Most recorders also have "Forgot password" on their own screen. The app cannot read or reset it.
+? The app asks if this is still my recorder
+Every device has a digital ID, and the app remembers the one from your first sign-in. Another one is normal after an update, a reset or a replacement. It can also mean that you are on another Wi-Fi, where a different device has the same address. The app sends no password until you decide.
+? The recorder has a new address
+At home, the app looks for it by itself. If it does not find it, remove the old recorder from this app and add it again with its new address. After that, remove your family members and invite them again, because their invites hold the old address. To keep an address for good, reserve it in your router.
 ? It says the password is wrong, but it is right
 Check capital letters and the user name, which is usually admin. After a few wrong tries most devices lock themselves for about half an hour, even for the right password. Wait, then try once more.
 
 Hikvision needs a separate user that you add under ONVIF.
 ?w Which cameras work?
-CP PLUS and Dahua work with everything. Trueview works on models with ONVIF. Hikvision, TP-Link Tapo, Imou and EZVIZ need a change first: switch on ONVIF, or make a camera account in their app. For other brands, look for the word ONVIF on the box or in the manual.
+CP PLUS and Dahua work with everything. So far we tried only CP PLUS on real devices. Trueview works on models with ONVIF. Hikvision, TP-Link Tapo, Imou and EZVIZ need a change first: switch on ONVIF, or make a camera account in their app. For other brands, look for the word ONVIF on the box or in the manual.
 
 Cameras that only work with their maker's app, such as Ring, Nest, most Xiaomi cameras and most battery cameras, do not work.
 
@@ -25,6 +31,8 @@ Please do not open your cameras to the internet without a VPN. That is how camer
 Go closer to the Wi-Fi router and try again, or use a cable. Wi-Fi extenders often make video slower. Fewer cameras at the same time also help.
 ? One camera stays black
 The recorder gets no picture from that camera. Check its power and its cable. If the camera works on the recorder's own screen, please tell us on the project page.
+?w A saved video does not play
+Some cameras save space with a format called H.265, and Windows does not always come with a player for it. The free player VLC plays it.
 ?a Where are my photos and videos?
 In your phone's gallery, in the album "CCTV Manager".
 ?w Where are my photos and videos?
@@ -36,20 +44,34 @@ Not yet. It is on our list.
 
 # Family
 ? How do I share the cameras?
-Open Family and choose "Invite someone". Send the link, and tell the person the code yourself. They get their own login that can only watch.
-? What can I see about them?
-When each person last watched, and their visits of the last 30 days. The recorder keeps this list. The invite tells them about it.
+Open Family and choose "Invite someone". Send the link. Tell the person the code in a call or face to face, not in the same chat. They get their own login that can only watch.
+
+It works on your home Wi-Fi. From anywhere else, their device needs a VPN to your home.
+? Inviting does not work
+The new login goes to the recorder only over an encrypted connection. Open the recorder's own menu, switch on HTTPS under Network, and try again. You must be on your home network and signed in as admin.
+? The code does not fit my invite
+A link and its code belong together. An old link needs a code with 6 digits, a newer one needs 8 letters and digits. Install the newest version of the app, then ask the owner to open Family, choose your name and send you the link and the code again. If the invite was made with version 1.0, the owner has to remove you and invite you again.
+? I was invited, but I see no cameras
+You are probably not on the Wi-Fi of the person who invited you. Join it, or ask that person for a VPN. If the app says that the invite does not work any more, ask for a new one.
 ? Someone should not watch any more
-Open Family, choose the name and then "Remove". It works at once.
+Open Family, choose the name and then "Remove". You must be on your home network for this. If the person used a VPN to your home, remove them there too.
 ? A phone was lost or stolen
-If it belonged to a family member, remove that person under Family. If it was yours, change the password on the recorder.
+If you use a VPN, remove the lost phone from it first. If the phone belonged to a family member, remove that person under Family. If it was yours, change the password on the recorder, sign in again in the app, and then remove your family members and invite them again.
 
 # The app
 ? Does the app send my video or password anywhere?
-No. It talks only to your own cameras. There is no account with us and no cloud, so there is nothing we could see.
+No. Your video and password go only to your own cameras. To find them, the app also asks the other devices on the same network if they are a camera. There is no account with us and no cloud, so there is nothing we could see.
+
+The recorder itself may still talk to its maker. If you do not use the maker's app any more, you can switch off P2P and UPnP in the recorder's menu under Network.
 ? What does it cost?
 Nothing. There are no ads and no subscription. The app is made by volunteers.
+?a How do I get a new version?
+Open Settings and choose "Look for a new version". The app does not look by itself. Install the new one over the old one, and your cameras stay.
+?w How do I get a new version?
+Open Settings and choose "Look for a new version". The app does not look by itself. Unpack it and start it from the new folder. Your cameras stay.
+?a I cannot open the app lock
+It uses the screen lock of your phone, and the app has no password of its own. If you remove the screen lock in the phone's settings, the app opens without it.
 ?a I have a new phone
 Install the app there and sign in again with the recorder password. On the old phone, open Settings, tap your profile and choose "Sign out on this phone".
 ?w I have a new PC
-Install the app there and sign in again with the recorder password. On the old PC, open Cameras and remove the devices from the list.
+Install the app there and sign in again with the recorder password. On the old PC, open Settings and choose "Sign out".

@@ -132,6 +132,11 @@ impl Builder {
 
     fn add(&mut self, n: &[u8]) {
         let Some(h) = n.first() else { return };
+        if self.data.len() + n.len() > MAX_PICTURE {
+            // No real picture is this big. Leave it out and wait for the next one.
+            (self.data, self.key) = (vec![], false);
+            return;
+        }
         let (key, setup) = match self.kind {
             Kind::H264 => (h & 31 == 5, matches!(h & 31, 7 | 8).then_some(h & 31)),
             _ => ((16..=21).contains(&(h >> 1 & 63)), (32..=34).contains(&(h >> 1 & 63)).then_some(h >> 1 & 63)),
@@ -203,8 +208,8 @@ impl Builder {
             let mut n = head.to_vec();
             n.extend_from_slice(rest);
             self.add(&n);
-        } else if self.data.len() > MAX_PICTURE {
-            self.data.clear(); // no real picture is this big
+        } else if self.data.len() + rest.len() > MAX_PICTURE {
+            (self.data, self.key) = (vec![], false);
         } else if !self.data.is_empty() {
             self.data.extend_from_slice(rest);
         }
@@ -230,6 +235,7 @@ impl Builder {
 /// Limits, so that a broken or hostile camera cannot fill up the memory.
 const MAX_PICTURE: usize = 8 << 20;
 const MAX_ANSWER: usize = 64 << 10;
+const MAX_WAITING: (usize, usize) = (2000, 64 << 20);
 
 /// A playing stream. Call `next` again and again to get the pictures.
 pub struct Session {
@@ -321,7 +327,8 @@ impl Session {
                 }
                 return match status {
                     200 => Ok(head),
-                    401 | 403 => Err(Fail::Login("The camera refused this login.".into())),
+                    // The question before this one was answered, so the login is right, but not for this camera.
+                    401 | 403 => Err(Fail::Unsupported("This login may not watch this camera.".into())),
                     s => {
                         crate::log(&format!("video: camera answered {s} to {method}"));
                         Err(Fail::Other("This camera is not sending a picture right now.".into()))
@@ -364,6 +371,10 @@ impl Session {
                         b.1.packet(&self.buf[4..n], &mut self.ready);
                     }
                     self.buf.drain(..n);
+                    // Pictures pile up here while a question is open. Seconds of video fit; an endless flood does not.
+                    if self.ready.len() > MAX_WAITING.0 || self.ready.len() > 8 && self.ready.iter().map(|s| s.data.len()).sum::<usize>() > MAX_WAITING.1 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
                     return Ok(None);
                 }
             } else if let (Some(b'R'), Some(at)) = (self.buf.first(), self.buf.windows(4).position(|w| w == b"\r\n\r\n")) {
@@ -413,6 +424,24 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Same time stamp, never an end: this used to grow until the phone closed the app.
+    #[test]
+    fn a_picture_that_never_ends_is_dropped() {
+        let t = Track { kind: Kind::H264, clock: 90000, channels: 1, setup: vec![], control: String::new() };
+        let (mut b, mut out) = (Builder::new(&t), VecDeque::new());
+        let mut p = vec![0x80, 96, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x41];
+        p.resize(60_000, 7);
+        let mut most = 0;
+        for _ in 0..400 {
+            b.packet(&p, &mut out);
+            most = most.max(b.data.len());
+        }
+        assert!(most <= MAX_PICTURE + 60_000 && out.is_empty(), "{most}");
+        // The next real picture is fine again.
+        b.packet(&[0x80, 0x80 | 96, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0x65, 1, 2], &mut out);
+        assert!(out.back().unwrap().key && out.back().unwrap().data.ends_with(&[0x65, 1, 2]));
+    }
 
     #[test]
     fn reads_track_descriptions() {

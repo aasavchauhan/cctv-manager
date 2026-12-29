@@ -1,5 +1,6 @@
 package app.cctvmanager
 
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
@@ -64,11 +65,21 @@ fun since(time: Long, now: Long): String {
 
 /** What is wrong when no camera answers, and what to do about it. */
 @Composable
-fun Trouble(modifier: Modifier = Modifier, onHelp: () -> Unit) {
-    val moved = Model.devices.firstNotNullOfOrNull { d -> Model.newAddress(d)?.let { d to it } }
-    LaunchedEffect(Model.network) { if (Model.onWifi) Model.search() }
-    if (moved != null) Note("${moved.first.name} seems to have a new address, ${moved.second}. Tap here to use it.", modifier, icon = Icons.Rounded.Refresh) { Model.moved(moved.first, moved.second); Model.scope.launch { Model.check() } }
-    else Note(if (!Model.onWifi && !Model.onVpn) "You are not on Wi-Fi. Join the camera Wi-Fi, or turn on your VPN when you are away." else "No camera answers. Is this the right Wi-Fi, and is the recorder switched on? Tap for help.", modifier, icon = Icons.Rounded.WifiOff, onClick = onHelp)
+fun Trouble(modifier: Modifier = Modifier, onHelp: () -> Unit) = Column(modifier, Arrangement.spacedBy(10.dp)) {
+    val moved = Model.devices.firstNotNullOfOrNull { d -> Model.movedTo[d.id]?.takeIf { Model.up[d.id] == false }?.let { d to it } }
+    // Search by itself only where the cameras could be. On other people's Wi-Fi the app does not ask around unless somebody wants it to.
+    val home = Model.devices.any { !it.guest && Model.near[it.id] == true }
+    LaunchedEffect(Model.network, home) { if (Model.onWifi && home) Model.search() }
+    if (moved != null) Note("${moved.first.name} has a new address, ${moved.second}. Tap here to use it.", icon = Icons.Rounded.Refresh) { Model.moved(moved.first, moved.second); Model.scope.launch { Model.check() } }
+    else Note(when {
+        !Model.onWifi && !Model.onVpn -> "You are not on Wi-Fi. Join the camera Wi-Fi, or turn on your VPN when you are away."
+        Model.onWifi && Model.onVpn -> "No camera answers, and a VPN is on. If your cameras are here with you, turn it off and try again."
+        Model.devices.all { it.guest } -> "These cameras answer only on the owner's Wi-Fi, or through a VPN to it. Tap for help."
+        else -> "No camera answers. Is this the right Wi-Fi, and is the recorder switched on? Tap for help."
+    }, icon = Icons.Rounded.WifiOff, onClick = onHelp)
+    if (moved == null && Model.onWifi && !home) Big(if (Model.searching) "Searching" else "Search this Wi-Fi", Modifier.fillMaxWidth(), busy = Model.searching, quiet = true) {
+        Model.scope.launch { Model.search(); if (Model.movedTo.isEmpty()) Model.message = "Your cameras were not found on this Wi-Fi." }
+    }
 }
 
 /** The first page. It shows still pictures only: nothing streams until the user asks for it. */
@@ -91,19 +102,19 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
         Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 24.dp), Arrangement.spacedBy(20.dp)) {
             if (shown.isEmpty()) Empty(Icons.Rounded.Videocam, "No cameras yet", "Connect your phone to the same Wi-Fi as your cameras. The app finds them for you.", "Find my cameras", onAdd)
             else {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Card).padding(18.dp), Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Card).animateContentSize().padding(18.dp), Arrangement.spacedBy(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(12.dp).clip(CircleShape).background(if (refused != null) Bad else if (ready > 0) Good else Soft))
                         Text(
                             when {
-                                refused != null -> if (Model.refused[refused.id] == "changed") "${refused.name} looks like another device" else "${refused.name} needs its password again"
+                                refused != null -> if (refused.guest && Model.refused[refused.id] == "login") "${refused.name}: your invite does not work any more" else if (Model.refused[refused.id] == "changed") "${refused.name} looks like another device" else "${refused.name} needs its password again"
                                 away -> "Your cameras are out of reach"
                                 checking && ready == 0 -> "Looking for your cameras"
                                 ready == shown.size -> if (ready == 1) "Your camera is ready" else "All $ready cameras are ready"
                                 else -> "$ready of ${shown.size} cameras are ready"
                             }, Modifier.padding(start = 12.dp), style = MaterialTheme.typography.titleMedium)
                     }
-                    if (refused != null) Big(if (Model.refused[refused.id] == "changed") "Look into it" else "Sign in", Modifier.fillMaxWidth()) { signIn = refused }
+                    if (refused != null) Big(if (refused.guest) "What now?" else if (Model.refused[refused.id] == "changed") "Look into it" else "Sign in", Modifier.fillMaxWidth()) { signIn = refused }
                     if (lost.isNotEmpty()) Text("Not answering: ${lost.joinToString { it.name }}", color = Soft, style = MaterialTheme.typography.bodyMedium)
                     if (if (refused == null) !away else ready > 0) Big("Watch live", Modifier.fillMaxWidth(), quiet = refused != null, onClick = onLive)
                     if (away || lost.isNotEmpty()) Big(if (Model.retrying) "Trying again" else "Try again", Modifier.fillMaxWidth(), busy = Model.retrying, quiet = !away) { Model.retry() }
@@ -122,7 +133,7 @@ fun HomeScreen(onLive: () -> Unit, onWatch: (Device, Int) -> Unit, onRecordings:
                     if (Model.devices.any { it.recorder }) RowLine("Old recordings", "Pick a day and watch it", Icons.Rounded.History, Accent, onRecordings)
                     Model.devices.firstOrNull { it.recorder && !it.guest }?.let { d ->
                         LaunchedEffect(d.id, Model.up[d.id]) { if (Model.up[d.id] == true) runCatching { People.refresh(d) } }
-                        RowLine("Family", People.lastVisitor(d) ?: "Share the cameras, see who watched", Icons.Rounded.Group, Accent, onFamily)
+                        RowLine("Family", "Share the cameras with people at home", Icons.Rounded.Group, Accent, onFamily)
                     }
                 }
             }

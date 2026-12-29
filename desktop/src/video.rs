@@ -13,7 +13,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Media::Audio::*;
 
@@ -25,6 +25,13 @@ pub fn ffmpeg() -> PathBuf {
     }
     near
 }
+
+/// Started from inside the zip file, Windows copies only the app itself and leaves the rest behind.
+pub const MISSING: &str = "Video cannot play, because a part of the app is missing. Unpack the whole zip file first: right-click it and choose \"Extract all\". Then start CCTV Manager from the new folder.";
+pub const BLOCKED: &str = "Video cannot start. Your antivirus program may have blocked the file ffmpeg.exe in the folder of this app.";
+
+/// The device answers, but this place on it never shows anything. Often no camera is connected there.
+const NOTHING: &str = "No picture from this camera. Check its power and its cable. If no camera is connected here, you can hide it in Live view, under Cameras.";
 
 /// What to play: live video, or old video from a moment on.
 #[derive(Clone)]
@@ -48,15 +55,22 @@ impl Source {
     }
 }
 
+/// What cameras really send. FFmpeg knows hundreds of other formats, and a mistake in one of them would be a way in for a bad camera.
+/// These are the names of its decoders, so MP3 is there twice.
+const FORMATS: &str = "h264,hevc,mjpeg,mpeg4,aac,aac_latm,pcm_alaw,pcm_mulaw,pcm_s16be,g722,g726,g726le,g723_1,opus,mp2,mp2float,mp3,mp3float";
+
 /// `tracks` names what to ask the camera for. Extra tracks, like event data, are left alone.
-fn start(input: &str, tracks: &str, pace: &[&str], args: &[&str], out: Stdio) -> io::Result<Child> {
+fn start(input: &str, tracks: &str, pace: &[&str], args: &[&str], out: Stdio) -> Result<Child, Fail> {
     let mut c = Command::new(ffmpeg());
-    c.args(pace).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp", "-allowed_media_types", tracks, "-fflags", "nobuffer", "-flags", "low_delay",
+    c.args(pace).args(["-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp", "-allowed_media_types", tracks, "-codec_whitelist", FORMATS, "-fflags", "nobuffer", "-flags", "low_delay",
             "-probesize", "1000000", "-analyzeduration", "1000000", "-i", input]);
     c.args(args).stdin(Stdio::null()).stdout(out).stderr(Stdio::piped());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no console window
-    let mut child = c.spawn()?;
+    let mut child = c.spawn().map_err(|e| {
+        log(&format!("ffmpeg does not start: {e}"));
+        Fail::Unsupported(if ffmpeg().exists() { BLOCKED } else { MISSING }.into())
+    })?;
     #[cfg(windows)]
     tie(&child);
     if let Some(e) = child.stderr.take() {
@@ -65,7 +79,7 @@ fn start(input: &str, tracks: &str, pace: &[&str], args: &[&str], out: Stdio) ->
             // Only the first few lines: a damaged stream can repeat the same message forever.
             for (i, l) in io::BufReader::new(e).lines().map_while(Result::ok).enumerate() {
                 if i < 5 {
-                    log(&format!("ffmpeg: {l}"));
+                    log(&format!("ffmpeg: {}", camcore::one_line(&l)));
                 }
             }
         });
@@ -98,6 +112,7 @@ pub enum State {
     Refused(&'static str),
     /// Old video only.
     Ended,
+    /// Trying again would not help.
     Failed(String),
 }
 
@@ -130,7 +145,7 @@ impl Player {
                 *sh.state.lock().unwrap() = s;
                 ctx.request_repaint();
             };
-            let mut wait = 2;
+            let (mut wait, mut vain) = (2, 0);
             while !st.load(Relaxed) {
                 let began = Instant::now();
                 let mut any = false;
@@ -149,15 +164,18 @@ impl Player {
                         log(&format!("video {}: {e}", src.cam.host));
                         return set(State::Refused(if matches!(e, Fail::Login(_)) { "login" } else { "changed" }));
                     }
+                    Err(Fail::Unsupported(why)) if why != BLOCKED => return set(State::Failed(why)),
                     Ok(()) if src.old.is_some() && any => return set(State::Ended),
+                    Err(Fail::Other(_)) | Ok(()) if !any && vain >= 2 => NOTHING.into(),
                     Err(e) => e.to_string(),
                     Ok(()) => "The video stopped.".into(),
                 };
+                vain = if any { 0 } else { vain + 1 };
                 log(&format!("video {}: {why}", src.cam.host));
                 if src.old.is_some() {
                     return set(State::Failed(if why == "The video stopped." { "There is no video at this time.".into() } else { why }));
                 }
-                set(State::Waiting(format!("{why} Trying again...")));
+                set(State::Waiting(if why == NOTHING { why.clone() } else { format!("{why} Trying again...") }));
                 if began.elapsed() > Duration::from_secs(30) {
                     wait = 2;
                 }
@@ -165,7 +183,7 @@ impl Player {
                 while Instant::now() < until && !st.load(Relaxed) {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                wait = (wait * 2).min(30);
+                wait = if why == NOTHING { 60 } else { (wait * 2).min(30) };
             }
         });
         Player { stop, shared }
@@ -195,12 +213,12 @@ impl Drop for Player {
 fn play(src: &Source, (w, h): (u32, u32), stop: &Flag, mut show: impl FnMut(ColorImage)) -> Result<(), Fail> {
     let url = relay(src.dial()?, stop.clone())?;
     let scale = format!("scale={w}:{h}:flags=bilinear");
-    let mut ff = start(&url, "video", src.pace(), &["-map", "0:v:0", "-an", "-sn", "-vf", &scale, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], Stdio::piped())
-        .map_err(|_| Fail::Other("ffmpeg.exe is missing from the app folder.".into()))?;
+    let mut ff = start(&url, "video", src.pace(), &["-map", "0:v:0", "-an", "-sn", "-vf", &scale, "-fps_mode", "passthrough", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"], Stdio::piped())?;
     let mut out = ff.stdout.take().expect("piped");
     let mut raw = vec![0u8; (w * h * 4) as usize];
     while !stop.load(Relaxed) && out.read_exact(&mut raw).is_ok() {
-        show(ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &raw));
+        // Video has no see-through parts, so this is the same picture with less work.
+        show(ColorImage::from_rgba_premultiplied([w as usize, h as usize], &raw));
     }
     let _ = ff.kill();
     let _ = ff.wait();
@@ -212,6 +230,8 @@ pub struct Sound {
     stop: Flag,
     /// It ended by itself: this camera has no sound, or this PC has no speakers.
     pub silent: Flag,
+    /// Something else went wrong.
+    pub why: Arc<OnceLock<String>>,
 }
 
 /// 40 milliseconds: 16000 samples a second, 2 bytes each.
@@ -219,8 +239,8 @@ const PIECE: usize = 1280;
 
 impl Sound {
     pub fn start(src: Source, ctx: Context) -> Sound {
-        let s = Sound { stop: Default::default(), silent: Default::default() };
-        let (stop, silent) = (s.stop.clone(), s.silent.clone());
+        let s = Sound { stop: Default::default(), silent: Default::default(), why: Default::default() };
+        let (stop, silent, why) = (s.stop.clone(), s.silent.clone(), s.why.clone());
         std::thread::spawn(move || {
             let r = src.dial().and_then(|d| Ok(relay(d, stop.clone())?)).and_then(|url| {
                 let mut ff = start(&url, "audio", src.pace(), &["-map", "0:a:0", "-vn", "-sn", "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"], Stdio::piped())?;
@@ -238,6 +258,7 @@ impl Sound {
             });
             if let Err(e) = r {
                 log(&format!("sound: {e}"));
+                let _ = why.set(e.to_string());
             }
             if !stop.load(Relaxed) {
                 silent.store(true, Relaxed);
@@ -323,15 +344,25 @@ impl Drop for Speaker {
 pub struct Recorder {
     stop: Flag,
     pub since: Instant,
+    pub file: PathBuf,
 }
 
 impl Recorder {
     pub fn start(cam: Arc<Camera>, profile: String, file: PathBuf, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) -> Recorder {
         let stop: Flag = Default::default();
-        let (st, asked) = (stop.clone(), stop.clone());
+        let (st, asked, to) = (stop.clone(), stop.clone(), file.clone());
         std::thread::spawn(move || {
             let name = file.to_string_lossy().to_string();
-            let r = dial(&cam, &profile).and_then(|d| Ok(relay(d, st)?)).and_then(|url| {
+            // Some cameras give only a few videos at the same time. A photo that is being taken frees its place soon.
+            let mut line = dial(&cam, &profile);
+            for _ in 0..2 {
+                if !matches!(line, Err(Fail::Offline(_))) || asked.load(Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                line = dial(&cam, &profile);
+            }
+            let r = line.and_then(|d| Ok(relay(d, st)?)).and_then(|url| {
                 let mut ff = start(&url, "video+audio", &[], &["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "matroska", "-y", &name], Stdio::null())?;
                 // When the relay closes, FFmpeg sees the end of the stream and finishes the file.
                 let mut late = 0;
@@ -352,7 +383,7 @@ impl Recorder {
                 }
             });
         });
-        Recorder { stop, since: Instant::now() }
+        Recorder { stop, since: Instant::now(), file: to }
     }
 }
 

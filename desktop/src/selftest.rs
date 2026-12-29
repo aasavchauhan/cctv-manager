@@ -88,7 +88,7 @@ const STEPS: &[(&str, fn(&mut App, Duration) -> bool)] = &[
     ("", |a, t| t > ms(2000) && { a.data.shown = a.devs.iter().filter(|d| d.recorder()).flat_map(|d| (0..4).map(|i| (format!("{}/{i}", d.key()), true))).collect(); a.close_big(); go(a, Page::Live) }),
     ("6-live-many", |a, t| a.live.playing().0 >= 5 && t > ms(2500)),
     ("", |a, _| { a.data.me = "Asha Rao".into(); go(a, Page::Home) }),
-    ("7-home", |a, t| a.last_visitor().is_some() && t > ms(1500)),
+    ("7-home", |_, t| t > ms(1500)),
     // One camera is missing for a moment. Everybody sees which one, and it comes back with one click.
     ("", |a, _| { let id = first(a); a.retrying = true; let d = a.devs.iter_mut().find(|d| d.id == id).unwrap(); (d.status, d.cam) = (Status::Offline, None); true }),
     ("7-missing", |_, t| t > ms(500)),

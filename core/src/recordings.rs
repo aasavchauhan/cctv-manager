@@ -44,7 +44,7 @@ fn pieces(text: &str) -> Vec<Piece> {
 pub fn day(cam: &Camera, channel: u32, day: &str) -> Res<Vec<Piece>> {
     let base = "/cgi-bin/mediaFileFind.cgi?action=";
     let made = cam.get(&format!("{base}factory.create"))?;
-    let id = values(&made).find(|(k, _)| *k == "result").map(|x| x.1.to_string()).filter(|i| i.chars().all(|c| c.is_ascii_digit()))
+    let id = values(&made).find(|(k, _)| *k == "result").map(|x| x.1.to_string()).filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_digit()))
         .ok_or_else(|| Fail::Unsupported("This device does not share its recordings.".into()))?;
     let read = || -> Res<Vec<Piece>> {
         cam.get(&format!("{base}findFile&object={id}&condition.Channel={channel}&condition.StartTime={day}%2000:00:00&condition.EndTime={day}%2023:59:59"))?;
@@ -75,7 +75,12 @@ pub fn day(cam: &Camera, channel: u32, day: &str) -> Res<Vec<Piece>> {
 /// The names given to the cameras on the recorder, in channel order.
 pub fn names(cam: &Camera) -> Res<Vec<String>> {
     let t = cam.get("/cgi-bin/configManager.cgi?action=getConfig&name=ChannelTitle")?;
-    Ok(values(&t).filter(|(k, _)| k.ends_with("].Name")).map(|x| x.1.to_string()).collect())
+    Ok(tidy_names(&t))
+}
+
+/// The place in the list is the number of the camera, so names without letters stay in.
+fn tidy_names(t: &str) -> Vec<String> {
+    values(t).filter(|(k, _)| k.ends_with("].Name")).take(256).map(|x| x.1.chars().filter(|c| !c.is_control()).take(60).collect()).collect()
 }
 
 /// Where to play from a moment on ("2026-12-28 10:15:30") until the end of that day.
@@ -88,6 +93,13 @@ pub fn address(channel: u32, from: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_have_limits() {
+        let t: String = (0..1000).map(|i| format!("table.ChannelTitle[{i}].Name={}\r\n", if i == 1 { String::new() } else { "x".repeat(500) })).collect();
+        let n = tidy_names(&t);
+        assert_eq!((n.len(), n[0].len(), n[1].len(), n[2].len()), (256, 60, 0, 60));
+    }
 
     #[test]
     fn reads_the_list() {

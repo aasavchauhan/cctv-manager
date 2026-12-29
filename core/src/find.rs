@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Found {
     pub ip: String,
+    /// The hardware address, as the system sees it. Empty when it cannot tell.
     pub mac: String,
+    /// The hardware address the device says it has. Good for a guess, but anybody can say anything.
+    pub says: String,
     pub brand: String,
     pub model: String,
     pub xaddr: String,
@@ -75,7 +78,7 @@ pub fn read_answer(text: &str, ip: &str) -> Option<Found> {
         m.str("Scopes").split_whitespace().find_map(|s| s.strip_prefix(&p)).map(decode).unwrap_or_default()
     };
     let xaddr = m.str("XAddrs").split_whitespace().find(|u| u.contains(&format!("//{ip}/")) || u.contains(&format!("//{ip}:"))).unwrap_or("").to_string();
-    Some(Found { ip: ip.into(), mac: String::new(), brand: scope("name"), model: scope("hardware"), xaddr, recorder: false })
+    Some(Found { ip: ip.into(), brand: scope("name"), model: scope("hardware"), xaddr, ..Default::default() })
 }
 
 const PROBE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\"><e:Header><w:MessageID>uuid:ID</w:MessageID><w:To e:mustUnderstand=\"true\">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>";
@@ -107,12 +110,11 @@ fn read_maker(data: &[u8], ip: &str) -> Option<Found> {
     };
     text.contains("deviceInfo").then(|| Found {
         ip: ip.into(),
-        mac: get("mac").unwrap_or_default().to_uppercase().replace('-', ":"),
+        says: get("mac").unwrap_or_default().to_uppercase().replace('-', ":"),
         brand: get("Vendor").unwrap_or_default(),
         // The type is the name on the box; the class only says NVR or IPC.
         model: get("DeviceType").filter(|m| !m.is_empty()).or_else(|| get("DeviceClass")).unwrap_or_default(),
-        xaddr: String::new(),
-        recorder: false,
+        ..Default::default()
     })
 }
 
@@ -126,6 +128,9 @@ fn neighbours() -> Vec<Ipv4Addr> {
     ips.dedup();
     ips
 }
+
+/// More answers than this are not from a home.
+const MOST: usize = 512;
 
 /// Calls out to everyone at once, and also to each address by itself: Wi-Fi extenders often lose the first kind.
 fn ask_everyone(time: Duration) -> BTreeMap<String, Found> {
@@ -154,15 +159,25 @@ fn ask_everyone(time: Duration) -> BTreeMap<String, Found> {
         }
         for s in &socks {
             while let Ok((n, SocketAddr::V4(a))) = s.recv_from(&mut buf) {
+                if start.elapsed() >= time {
+                    break; // a flood of answers must not keep the search going
+                }
                 let ip = a.ip().to_string();
+                if out.len() >= MOST && !out.contains_key(&ip) {
+                    continue;
+                }
+                // A sender's address is easy to fake. Without this, somebody on the Wi-Fi could send the app to a server on the internet.
+                if !crate::invite::at_home(&ip) {
+                    continue;
+                }
                 if let Some(f) = read_maker(&buf[..n], &ip) {
                     let e: &mut Found = out.entry(ip).or_insert_with(|| f.clone());
-                    e.mac = f.mac;
+                    e.says = f.says;
                     if e.model.is_empty() {
                         e.model = f.model;
                     }
                 } else if let Some(mut f) = read_answer(&String::from_utf8_lossy(&buf[..n]), &ip) {
-                    f.mac = out.get(&ip).map(|o| o.mac.clone()).unwrap_or_default();
+                    f.says = out.get(&ip).map(|o| o.says.clone()).unwrap_or_default();
                     out.insert(ip, f);
                 }
             }
@@ -219,16 +234,17 @@ pub fn search(deep: bool) -> Vec<Found> {
     if boxes.len() < n || n == 1 {
         boxes.iter().for_each(|ip| found.get_mut(ip).unwrap().recorder = true);
     }
-    all_at_once(found.into_values().collect(), 16, |f: Found| Found { mac: Some(mac_of(&f.ip)).filter(|m| !m.is_empty()).unwrap_or(f.mac), ..f })
+    // Saved cameras are recognised by it, so only the system's own word counts, not what a device says about itself.
+    all_at_once(found.into_values().collect(), 16, |f: Found| Found { mac: mac_of(&f.ip), ..f })
 }
 
 /// Which saved devices answer right now. Works away from home too, through a VPN.
 /// On the local network the hardware address must match, so a login is never offered to a stranger.
 pub fn answering(list: Vec<(u64, String, String)>) -> Vec<u64> {
     all_at_once(list, 16, |(id, ip, mac)| {
-        // "192.168.1.9:8443" stands for a device on an unusual port.
-        let (ip, port) = ip.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), Some(p.parse::<u16>().ok()?)))).unwrap_or((ip.clone(), None));
-        let up = match port { Some(p) => answers(&ip, &[p]), None => answers(&ip, &[554, 443]) };
+        // "192.168.1.9:8443" stands for a device on an unusual port, and "192.168.1.9:+8080" for one that may also be on that port.
+        let (ip, port) = ip.rsplit_once(':').and_then(|(h, p)| Some((h.to_string(), Some((p.starts_with('+'), p.trim_start_matches('+').parse::<u16>().ok()?))))).unwrap_or((ip.clone(), None));
+        let up = match port { Some((false, p)) => answers(&ip, &[p]), Some((true, p)) => answers(&ip, &[554, 443, p]), None => answers(&ip, &[554, 443]) };
         let same = || mac.is_empty() || !nearby(&ip) || Some(mac_of(&ip)).filter(|m| !m.is_empty()).is_none_or(|m| m == mac);
         (up && same()).then_some(id)
     }).into_iter().flatten().collect()
@@ -281,7 +297,7 @@ mod tests {
         let mut a = p[..32].to_vec();
         a.extend(br#"{"mac":"02:00:00:00:00:0a","method":"client.notifyDevInfo","params":{"deviceInfo":{"DeviceClass":"NVR","DeviceType":"CP-UNR-104F1","IPv4Address":{"IPAddress":"192.168.1.60"},"Vendor":"CPPLUS"}}}"#);
         let f = read_maker(&a, "192.168.1.60").unwrap();
-        assert_eq!((f.mac.as_str(), f.model.as_str(), f.brand.as_str()), ("02:00:00:00:00:0A", "CP-UNR-104F1", "CPPLUS"));
+        assert_eq!((f.says.as_str(), f.model.as_str(), f.brand.as_str()), ("02:00:00:00:00:0A", "CP-UNR-104F1", "CPPLUS"));
         assert!(read_maker(&p, "192.168.1.60").is_none(), "our own question is not an answer");
         assert!(read_maker(b"DHIP", "x").is_none());
     }

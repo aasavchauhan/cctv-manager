@@ -27,7 +27,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -52,10 +52,10 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Loads something from the camera and shows it, or says why it could not. */
+/** Loads something from the camera and shows it, or says why it could not. What was there before stays until the new answer comes, so the page does not jump. */
 @Composable
 private fun <T> Loaded(vararg keys: Any?, load: suspend () -> T, show: @Composable (T) -> Unit) {
-    var value by remember(*keys) { mutableStateOf<Result<T>?>(null) }
+    var value by remember { mutableStateOf<Result<T>?>(null) }
     LaunchedEffect(*keys) { value = try { Result.success(load()) } catch (e: Exception) { Result.failure(CoreError("other", plain(e))) } }
     val v = value
     when {
@@ -66,19 +66,20 @@ private fun <T> Loaded(vararg keys: Any?, load: suspend () -> T, show: @Composab
 }
 
 @Composable
-fun SettingsScreen(d: Device, onBack: () -> Unit) {
+fun SettingsScreen(d: Device, first: Int = 0, onBack: () -> Unit) {
     val app = LocalContext.current.applicationContext
     var tab by remember { mutableIntStateOf(if (d.guest) 2 else 0) }
-    var channel by remember { mutableIntStateOf(0) }
+    var chosen by remember { mutableIntStateOf(first) }
+    val channel = chosen.coerceIn(0, (d.channels.size - 1).coerceAtLeast(0)) // a new sign-in may bring fewer cameras
     var signIn by remember { mutableStateOf(false) }
     val near = Model.near[d.id] == true && !d.guest
     val refused = Model.refused[d.id]
-    val player = remember(d.id, d.pass, channel) { if (d.channels.isEmpty()) null else Player(app, Source(d, channel, hd = false)) }
+    val player = remember(d.id, d.pass, d.ip, channel) { if (d.channels.isEmpty()) null else Player(app, Source(d, channel, hd = false)) }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-            Text(d.name, Modifier.padding(start = 4.dp), style = MaterialTheme.typography.titleLarge)
+            Text(d.name, Modifier.weight(1f).padding(horizontal = 4.dp), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (player != null && tab < 2) Night { Box(Modifier.fillMaxWidth().height(videoHeight()).background(Color.Black), Alignment.Center) {
             Video(player, Modifier.aspectRatio(player.source.shape))
@@ -86,14 +87,15 @@ fun SettingsScreen(d: Device, onBack: () -> Unit) {
         } }
         if (!d.guest) Choices(listOf("Picture", "Quality", "Device"), tab, Modifier.padding(16.dp)) { tab = it }
         if (d.channels.size > 1 && tab < 2) Row(Modifier.horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 12.dp), Arrangement.spacedBy(8.dp)) {
-            d.channels.indices.forEach { Chip(d.title(it), it == channel) { channel = it } }
+            d.channels.indices.forEach { Chip(d.title(it), it == channel) { chosen = it } }
         }
         Column(Modifier.navigationBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp), Arrangement.spacedBy(20.dp)) {
             val open = near && refused == null
-            if (refused == "changed") Note("This does not look like the same device any more. Tap to look into it.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
+            if (refused == "login" && d.guest) Note("This invite does not work any more. Tap to see what you can do.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
+            else if (refused == "changed") Note("This does not look like the same device any more. Tap to look into it.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
             else if (refused != null) Note("The camera did not accept the saved password. Tap to sign in again.", color = Bad, icon = Icons.Rounded.Lock) { signIn = true }
-            else if (d.guest) Note("These cameras were shared with you. You can watch, but only the owner can change settings. The owner can see when you last watched.")
-            else if (!near) Note("You can watch from anywhere, but settings open only on the camera's own network.", icon = Icons.Rounded.Lock)
+            else if (d.guest) Note("These cameras were shared with you. You can watch, but only the owner can change settings.")
+            else if (!near) Note("You can watch from anywhere, but settings open only on the camera's own network. Join its Wi-Fi to change them.", icon = Icons.Rounded.Lock)
             when (tab) {
                 0 -> if (open) key(channel) { Picture(d, d.channels[channel]) }
                 1 -> if (open) key(channel) { QualityTab(d, d.channels[channel]) }
@@ -140,7 +142,7 @@ private fun Picture(d: Device, c: Channel) {
                     var on by remember(o) { mutableStateOf(o.getBoolean("on")) }
                     val level = o.optJSONObject("level")
                     fun set(l: Int? = null) = send(JSONObject().put(k, JSONObject().put("on", on).apply { if (l != null) put("level", l) }))
-                    RowLine(label, onClick = { on = !on; set() }) { Switch(on, { on = it; set() }) }
+                    SwitchLine(label, on = on) { on = it; set() }
                     if (on && level != null) Level("Strength", level) { set(it) }
                 }
             }
@@ -190,13 +192,7 @@ private fun Sound(d: Device, c: Channel) {
         }
     }
     Group("Sound") {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Microphone")
-                Text("In live video and recordings", color = Soft, style = MaterialTheme.typography.bodyMedium)
-            }
-            Switch(on, { on = it; send("on", it) })
-        }
+        SwitchLine("Microphone", "In live video and recordings", on = on) { on = it; send("on", it) }
         if (!m.isNull("volume") && on) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Volume")
             Slider(volume, { volume = it }, Modifier.weight(1f).padding(start = 16.dp), valueRange = 0f..100f, onValueChangeFinished = { send("volume", volume) })
@@ -231,9 +227,10 @@ private fun Encoder(d: Device, q: Quality, title: String) {
                     val (a, b) = (o?.optDouble("min", 64.0) ?: 64.0).toFloat().coerceAtLeast(16f) to (o?.optDouble("max", 8192.0) ?: 8192.0).toFloat()
                     if (b > a) {
                         Row { Text("Data", Modifier.weight(1f)); Text("${rate.roundToInt()} kbit/s", color = Soft) }
-                        Slider(rate.coerceIn(a, b), { rate = (it / 64).roundToInt() * 64f }, valueRange = a..b)
+                        Slider(rate.coerceIn(a, b), { rate = ((it / 64).roundToInt() * 64f).coerceIn(a, b) }, valueRange = a..b)
                     }
                 }
+                if (dirty) Text("This changes the camera itself, also what the recorder saves.", color = Soft, style = MaterialTheme.typography.bodyMedium)
                 if (dirty) Big("Save", Modifier.fillMaxWidth(), size in sizes || sizes.isEmpty(), busy) {
                     busy = true
                     scope.launch {
@@ -279,7 +276,7 @@ private fun DeviceTab(d: Device, open: Boolean, onSignIn: () -> Unit, onGone: ()
     var remove by remember { mutableStateOf(false) }
     Group("In this app") {
         OutlinedTextField(name, { name = it.take(40); if (name.isNotBlank()) Model.change(d.copy(name = name.trim())) }, Modifier.fillMaxWidth().padding(14.dp), label = { Text("Name") }, singleLine = true)
-        RowLine("Show in Live", if (d.recorder) "Turn on if some cameras can only be seen through this recorder" else null, onClick = { Model.change(d.copy(live = !d.live)) }) { Switch(d.live, { Model.change(d.copy(live = it)) }) }
+        SwitchLine("Show in Live", if (d.recorder) "Turn on if some cameras can only be seen through this recorder" else null, on = d.live) { Model.change(d.copy(live = it)) }
         if (!d.guest) RowLine("Change saved login", "Signed in as ${d.user}", onClick = onSignIn)
     }
     if (d.channels.size > 1) Names(d)
@@ -288,13 +285,13 @@ private fun DeviceTab(d: Device, open: Boolean, onSignIn: () -> Unit, onGone: ()
         Net(d)
     }
     Group("Device") {
-        RowLine("Model", d.model)
-        RowLine("Software", d.firmware)
+        if (d.model.isNotEmpty() && !d.guest) RowLine("Model", d.model)
+        if (d.firmware.isNotEmpty()) RowLine("Software", d.firmware)
         RowLine("Address", d.ip)
         if (open) Restart(d)
         RowLine("Remove from this app", "The camera itself keeps working", onClick = { remove = true })
     }
-    if (remove) Ask("Remove ${d.name}?", "You can add it again later with its password.", "Remove", true, { remove = false }) { Model.remove(d); onGone() }
+    if (remove) Ask("Remove ${d.name}?", if (d.guest) "You can join again later with a new invite." else "You can add it again later with its password.", "Remove", true, { remove = false }) { Model.remove(d); onGone() }
 }
 
 /** What each camera on a recorder is called, in this app. */
@@ -333,10 +330,11 @@ private fun Clock(d: Device) {
         }
         Group("Date and time") {
             val auto = k.getBoolean("auto")
-            RowLine("Clock", when { gap == null -> "Unknown"; abs(gap) <= 3 -> "Correct"; gap > 0 -> "${length(gap)} ahead"; else -> "${length(-gap)} behind" }) {
+            val byHand = if (auto) ". Setting it by hand turns the automatic time off." else ""
+            RowLine("Clock", when { gap == null -> "Unknown"; abs(gap) <= 3 -> "Correct"; gap > 0 -> "${length(gap)} ahead$byHand"; else -> "${length(-gap)} behind$byHand" }) {
                 if (gap == null || abs(gap) > 3) TextButton({ set(false) }) { Text("Set to phone time") } else Tick()
             }
-            RowLine("Set by itself from the internet", if (auto) "From ${k.getString("server")}" else "Only works if the camera has internet", onClick = { set(!auto) }) { Switch(auto, { set(it) }) }
+            SwitchLine("Set by itself from the internet", if (auto) "From ${k.getString("server")}" else "Only works if the camera has internet", on = auto) { set(it) }
         }
     }
 }
@@ -355,7 +353,7 @@ private fun Net(d: Device) {
         var busy by remember { mutableStateOf(false) }
         val dirty = dhcp != n.getBoolean("dhcp") || !dhcp && (ip != n.getString("ip") || mask != n.getString("mask") || gateway != n.getString("gateway"))
         Group("Network") {
-            RowLine("Address from the router", if (dhcp) "The address can change by itself" else "The address always stays the same", onClick = { dhcp = !dhcp }) { Switch(dhcp, { dhcp = it }) }
+            SwitchLine("Address from the router", if (dhcp) "The address can change by itself" else "The address always stays the same", on = dhcp) { dhcp = it }
             Column(Modifier.padding(horizontal = 14.dp).padding(bottom = 14.dp), Arrangement.spacedBy(10.dp)) {
                 if (!dhcp) listOf<Triple<String, String, (String) -> Unit>>(Triple("IP address", ip) { ip = it }, Triple("Subnet mask", mask) { mask = it }, Triple("Router address", gateway) { gateway = it }).forEach { (l, v, set) ->
                     OutlinedTextField(v, set, Modifier.fillMaxWidth(), label = { Text(l) }, singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
@@ -363,12 +361,13 @@ private fun Net(d: Device) {
                 if (dirty) Big("Save network", Modifier.fillMaxWidth(), busy = busy) { ask = true }
             }
         }
-        if (ask) Ask("Change the network?", if (dhcp) "The camera may get a new address. If it disappears, search for it again on the Cameras page." else "The camera moves to $ip. With a wrong address it can become unreachable.", "Change", true, { ask = false }) {
+        if (ask) Ask("Change the network?", if (dhcp) "The camera may get a new address. If it disappears, open Settings, tap \"Add a camera or recorder\" and search again." else "The camera moves to $ip. With a wrong address it can become unreachable.", "Change", true, { ask = false }) {
             busy = true
             scope.launch {
                 try {
                     val r = Model.ask(d, "set_network", "dhcp" to dhcp, "ip" to ip, "mask" to mask, "gateway" to gateway, "dns" to JSONArray(dns)) as JSONObject
-                    if (!dhcp && ip.trim() != d.ip) Model.moved(d, ip.trim())
+                    // Until it has restarted, it still answers at the old address.
+                    if (!dhcp && ip.trim() != d.ip && !r.getBoolean("restart")) Model.moved(d, ip.trim())
                     Model.message = if (r.getBoolean("restart")) "Saved. Restart the camera to use it." else "Saved"
                 } catch (e: Exception) { Model.message = plain(e); round++ }
                 busy = false

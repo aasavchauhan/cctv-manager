@@ -3,8 +3,17 @@ use camcore_android::{answer, next};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-struct Sim(Child);
+struct Sim(Child, Arc<Mutex<Vec<String>>>);
+impl Sim {
+    /// How many wrong logins the pretend camera has counted. A real one locks the account after three to five.
+    fn refused(&self) -> usize {
+        std::thread::sleep(Duration::from_millis(200));
+        self.1.lock().unwrap().iter().filter(|l| l.contains("\"refused\"")).count()
+    }
+}
 impl Drop for Sim {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -21,8 +30,10 @@ fn sim(port: u16, video: &str, extra: &[&str]) -> Sim {
     while !l.contains("ready") {
         assert!(out.read_line(&mut l).unwrap() > 0, "the pretend camera did not start");
     }
-    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(drop));
-    Sim(c)
+    let said = Arc::new(Mutex::new(vec![]));
+    let to = said.clone();
+    std::thread::spawn(move || out.lines().map_while(Result::ok).for_each(|l| to.lock().unwrap().push(l)));
+    Sim(c, said)
 }
 
 fn ask(op: &str, a: Value) -> Value {
@@ -138,9 +149,93 @@ fn recorder_lists_old_video() {
 #[test]
 #[ignore]
 fn a_wrong_password_says_login() {
-    let _s = sim(18230, "cam.h264", &[]);
+    let s = sim(18230, "cam.h264", &[]);
     let v: Value = serde_json::from_str(&answer("connect", &json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18230/onvif/device_service", "user": "admin", "pass": "x"}).to_string())).unwrap();
     assert_eq!(v["kind"], "login");
+    assert_eq!(s.refused(), 1, "one typing mistake is one wrong try");
+}
+
+/// Tell the pretend camera to behave differently from now on.
+fn pretend(port: u16, what: &str) {
+    let mut web = camcore::net::Conn::open("127.0.0.1", port, true, Duration::from_secs(3)).unwrap();
+    write!(web, "GET /pretend/{what} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert_eq!(camcore::net::read_reply(&mut web, &mut vec![], Duration::from_secs(3)).unwrap().status, 200);
+}
+
+/// An account that may not do everything is not a wrong password. The app would stop all video and ask for the password again.
+#[test]
+#[ignore]
+fn a_missing_right_does_not_sign_out() {
+    let s = sim(18300, "cam.h264", &["--channels", "4", "--model", "CP-UNR-104F1", "--people"]);
+    let c = open(18300);
+    let cam = c["cam"].clone();
+    let kind = |op: &str, a: Value| -> Value { serde_json::from_str::<Value>(&answer(op, &a.to_string())).unwrap()["kind"].clone() };
+    let plays = |n: usize| {
+        let v: Value = serde_json::from_str(&answer("play", &json!({"cam": cam, "profile": c["channels"][n]["streams"][1]["profile"]}).to_string())).unwrap();
+        if let Some(id) = v["ok"]["stream"].as_i64() {
+            ask("stop", json!({ "stream": id }));
+        }
+        v["kind"].clone()
+    };
+    // One setting.
+    pretend(18300, "deny?SetImagingSettings");
+    let set = json!({"cam": cam, "source": c["channels"][0]["source"], "set": {"Brightness": 60}});
+    assert_eq!((kind("set_picture", set.clone()), plays(0)), (json!("other"), Value::Null));
+    std::thread::sleep(Duration::from_millis(10_500));
+    assert_eq!((kind("set_picture", set), plays(0), s.refused()), (json!("other"), Value::Null, 0));
+    // One camera.
+    pretend(18300, "deny?channel=3");
+    assert_eq!((plays(2), plays(0)), (json!("unsupported"), Value::Null));
+    // The whole web page, as on brands that keep separate accounts for it. Everything is asked at once, and again later.
+    pretend(18300, "deny?web");
+    for _ in 0..2 {
+        std::thread::scope(|t| {
+            t.spawn(|| assert_eq!(kind("members", json!({"cam": cam})), "other"));
+            t.spawn(|| assert_eq!(kind("recordings", json!({"cam": cam, "channel": 1, "day": "2026-12-28"})), "other"));
+        });
+        assert_eq!(plays(0), Value::Null);
+    }
+    assert!(s.refused() <= 2, "{} wrong tries on the web page", s.refused());
+}
+
+/// Some devices close the line on a wrong password and say nothing. That must not look like a weak Wi-Fi, where the app asks again and again.
+#[test]
+#[ignore]
+fn a_line_that_breaks_at_the_login_is_not_tried_again() {
+    let s = sim(18320, "cam.h264", &["--channels", "4", "--model", "CP-UNR-104F1", "--people"]);
+    pretend(18320, "deny?hangup");
+    let kind = |op: &str, a: Value| serde_json::from_str::<Value>(&answer(op, &a.to_string())).unwrap()["kind"].clone();
+    assert_eq!(kind("connect", json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18320/onvif/device_service", "user": "admin", "pass": "x"})), "cut");
+    assert_eq!(s.refused(), 1);
+    assert_eq!(kind("join", json!({"ip": "127.0.0.1", "port": 18320, "tls": true, "user": "cm_mom4", "pass": "x", "profile": "path:18321:/cam/realmonitor?channel=1&subtype=1"})), "cut");
+    assert_eq!(s.refused(), 2);
+    // Nobody there at all: that is harmless, and the app may ask again.
+    assert_eq!(kind("connect", json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18329/onvif/device_service", "user": "admin", "pass": "x"})), "offline");
+}
+
+/// The password was changed on the recorder while the app was in the background. Then all its cameras open at once.
+#[test]
+#[ignore]
+fn a_changed_password_is_tried_only_once() {
+    let s = sim(18290, "cam.h264", &["--channels", "8", "--model", "CP-UNR-108F1", "--people"]);
+    let c = open(18290);
+    let cam = c["cam"].clone();
+    std::thread::sleep(Duration::from_millis(10_500));
+    pretend(18290, "password?another");
+    let now = |op: &str, a: Value| -> Value { serde_json::from_str(&answer(op, &a.to_string())).unwrap() };
+    std::thread::scope(|t| {
+        for ch in c["channels"].as_array().unwrap() {
+            t.spawn(|| assert_eq!(now("play", json!({"cam": cam, "profile": ch["streams"][1]["profile"]}))["kind"], "login"));
+        }
+        t.spawn(|| assert_eq!(now("members", json!({"cam": cam}))["kind"], "login"));
+        t.spawn(|| assert_eq!(now("recordings", json!({"cam": cam, "channel": 1, "day": "2026-12-28"}))["kind"], "login"));
+    });
+    assert_eq!(s.refused(), 1, "ten questions at once, but only one wrong try");
+    // Signing in with the new password works at once.
+    let again = ask("connect", json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18290/onvif/device_service", "user": "admin", "pass": "another", "trust": c["trust"]}));
+    let v = ask("play", json!({"cam": again["cam"], "profile": c["channels"][3]["streams"][1]["profile"]}));
+    ask("stop", json!({ "stream": v["stream"] }));
+    assert_eq!(s.refused(), 1);
 }
 
 #[test]
@@ -174,11 +269,7 @@ fn family_can_join_watch_and_be_removed() {
     assert!(no["error"].is_string(), "a guest cannot invite others");
 
     let p = people();
-    assert_eq!((&p[1]["name"], &p[1]["memo"], &p[1]["admin"], &p[1]["online"]), (&json!(user), &json!("Mom & Dad é"), &json!(false), &json!(true)));
-    let l = ask("logins", json!({"cam": cam, "from": "2020-01-01 00:00:00", "to": "2099-01-01 00:00:00"}));
-    let l = l.as_array().unwrap();
-    assert_eq!(l.iter().filter(|x| x["user"] == user).count(), 1, "many requests are one visit: {l:?}");
-    assert!(l.windows(2).all(|w| w[0]["time"].as_str() >= w[1]["time"].as_str()));
+    assert_eq!((&p[1]["name"], &p[1]["memo"], &p[1]["admin"]), (&json!(user), &json!("Mom & Dad é"), &json!(false)));
 
     ask("uninvite", json!({"cam": cam, "user": user}));
     assert_eq!(people().as_array().unwrap().len(), 1);
@@ -195,7 +286,7 @@ fn makes_a_qr_code() {
     assert!(dots.starts_with("11111110"), "starts with the corner mark");
 }
 
-/// Older recorders accept each login question once and cannot filter their history.
+/// Older recorders accept each login question once.
 #[test]
 #[ignore]
 fn strict_recorders_work_too() {
@@ -204,9 +295,6 @@ fn strict_recorders_work_too() {
     for _ in 0..3 {
         assert_eq!(ask("members", json!({"cam": c["cam"]})).as_array().unwrap().len(), 3);
     }
-    let l = ask("logins", json!({"cam": c["cam"], "from": "2020-01-01 00:00:00", "to": "2099-01-01 00:00:00"}));
-    assert!(l.as_array().unwrap().iter().any(|x| x["user"] == "cm_mom4"));
-    assert_eq!(ask("logins", json!({"cam": c["cam"], "from": "2020-01-01 00:00:00", "to": "2020-01-02 00:00:00"})), json!([]));
 }
 
 /// The recorder at home opens port 443 but never answers settings questions there. That must not cost 8 seconds.

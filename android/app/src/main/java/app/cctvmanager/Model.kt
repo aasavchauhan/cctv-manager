@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -30,7 +31,11 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -160,6 +165,7 @@ object Model {
             all.optJSONArray("people")?.objects()?.forEach { people += Person(it.getString("device"), it.getString("user"), it.getString("name"), it.getString("pass")) }
             all.getJSONArray("devices").objects().forEach { d ->
                 trust[d.getString("id")] = d.optString("trust")
+                if (d.optBoolean("refused")) refused[d.getString("id")] = "login"
                 devices += Device(d.getString("id"), d.getString("ip"), d.getString("xaddr"), d.getString("name"), d.getString("model"), d.optString("firmware"), d.optString("serial"),
                     d.getString("user"), d.getString("pass"), d.getBoolean("recorder"), d.getBoolean("live"),
                     d.getJSONArray("channels").objects().map { c ->
@@ -179,6 +185,8 @@ object Model {
             .put("people", JSONArray(people.map { JSONObject().put("device", it.device).put("user", it.user).put("name", it.name).put("pass", it.pass) })).put("devices", JSONArray(devices.map { d ->
             JSONObject().put("id", d.id).put("ip", d.ip).put("xaddr", d.xaddr).put("name", d.name).put("model", d.model).put("firmware", d.firmware).put("serial", d.serial)
                 .put("user", d.user).put("pass", d.pass).put("recorder", d.recorder).put("live", d.live).put("guest", d.guest).put("port", d.port).put("tls", d.tls).put("trust", trust[d.id] ?: "")
+                // Every try with a wrong password counts on the device, so the app must not start over each time it is opened.
+                .put("refused", !d.guest && refused[d.id] == "login")
                 .put("channels", JSONArray(d.channels.map { c ->
                     JSONObject().put("source", c.source).put("vsc", c.vsc).put("name", c.name).put("number", c.number).put("streams", JSONArray(c.streams.map { JSONObject().put("profile", it.profile).put("encoder", it.encoder).put("w", it.w).put("h", it.h) }))
                 }))
@@ -199,19 +207,27 @@ object Model {
 
     /** The device has a new address now. */
     fun moved(d: Device, ip: String) {
-        handles.remove(d.id)
+        drop(d.id)
+        if (refused[d.id] == "changed") refused.remove(d.id)
+        movedTo.remove(d.id)
         change(d.copy(ip = ip, xaddr = d.xaddr.replace(d.ip, ip)))
     }
 
     fun remove(d: Device) {
         devices.removeAll { it.id == d.id }
         people.removeAll { it.device == d.id }
-        handles.remove(d.id)?.let { h -> scope.launch { runCatching { Core.ask("disconnect", "cam" to h) } } }
+        drop(d.id)
         trust.remove(d.id)
         refused.remove(d.id)
-        cache("${d.id}-people.json").delete()
-        thumbs.keys.filter { it.startsWith(d.id) }.forEach { thumbs.remove(it); File(app.cacheDir, "$it.jpg").delete() }
+        movedTo.remove(d.id)
+        thumbs.keys.filter { it.startsWith("${d.id}-") }.forEach { thumbs.remove(it) }
+        app.cacheDir.listFiles { f -> f.name.startsWith("${d.id}-") }?.forEach { it.delete() }
         save()
+    }
+
+    /** Lets go of the signed-in connection. The next question signs in again. */
+    private fun drop(id: String) {
+        handles.remove(id)?.let { h -> scope.launch { runCatching { Core.ask("disconnect", "cam" to h) } } }
     }
 
     /** A file that may disappear at any time. */
@@ -225,6 +241,8 @@ object Model {
         myShade = 0
         locked = false
         save()
+        app.cacheDir.listFiles()?.forEach { if (it.isFile) it.delete() }
+        listOf(log, File(app.filesDir, "cameras.damaged"), File(app.filesDir, "crashed")).forEach { it.delete() }
     }
 
     // ---- passwords, locked with a key that never leaves the phone's secure chip ----
@@ -252,10 +270,19 @@ object Model {
 
     // ---- talking to devices ----
 
+    /** When a device broke off a sign-in. All its cameras ask at once, and each try could count as a wrong password, so one is enough for all. */
+    private val cuts = ConcurrentHashMap<String, Pair<Long, CoreError>>()
+
+    /** The user pressed "Try again". */
+    fun tryAgain(d: Device) { cuts.remove(d.id) }
+
     /** Signs in when needed, and gives the number the camera code uses for this device. */
-    suspend fun connect(d: Device): Long = locks.getOrPut(d.id) { Mutex() }.withLock {
+    suspend fun connect(shown: Device): Long = locks.getOrPut(shown.id) { Mutex() }.withLock {
+        // The address or the password may have changed since the screen that asks was drawn.
+        val d = devices.firstOrNull { it.id == shown.id } ?: shown
         handles[d.id]?.let { return it }
         refused[d.id]?.let { throw CoreError(it, if (it == "login") "The camera refused this login." else "This does not look like the same device any more.") }
+        cuts[d.id]?.let { (at, e) -> if (SystemClock.elapsedRealtime() - at < 20_000) throw e }
         try {
             val pass = runCatching { unlock(d.pass) }.getOrElse { throw CoreError("login", "Please type the password again.") }
             val r = (if (d.guest) Core.ask("join", "ip" to d.ip, "port" to d.port, "tls" to d.tls, "user" to d.user, "pass" to pass, "profile" to d.channels.first().streams.first().profile, "trust" to trust[d.id])
@@ -263,6 +290,7 @@ object Model {
             looks(d, r)
             r.getLong("cam").also { handles[d.id] = it }
         } catch (e: CoreError) {
+            if (e.kind == "cut") cuts[d.id] = SystemClock.elapsedRealtime() to e
             failed(d, e)
             throw e
         }
@@ -297,15 +325,17 @@ object Model {
     fun failed(d: Device, e: CoreError) {
         note("${d.model}: ${e.message}")
         if (e.kind == "login" || e.kind == "changed") {
-            refused[d.id] = e.kind
+            val new = refused.put(d.id, e.kind) != e.kind
             handles.remove(d.id)
+            if (new && e.kind == "login" && !d.guest) scope.launch { save() }
         }
     }
 
     private fun host(ip: String) = ip.substringBefore(':')
 
-    /** Sign in to a new device, or to a saved one with a new login. */
-    suspend fun signIn(ip: String, xaddr: String, user: String, pass: String, old: Device? = null): Device {
+    /** Sign in to a new device, or to a saved one with a new login. [typed] may be copied from a browser. */
+    suspend fun signIn(typed: String, xaddr: String, user: String, pass: String, old: Device? = null): Device {
+        val ip = typed.trim().substringAfter("://").substringBefore('/')
         val at = xaddr.ifEmpty { if (':' in ip) "https://$ip/onvif/device_service" else "" }
         val r = Core.ask("connect", "ip" to host(ip), "xaddr" to at, "user" to user, "pass" to pass, "trust" to old?.let { trust[it.id] }) as JSONObject
         val cam = r.getLong("cam")
@@ -319,7 +349,9 @@ object Model {
         val model = r.getString("model")
         val name = old?.name ?: if (recorder) "Recorder" else "Camera ${devices.count { !it.recorder } + 1}"
         val d = Device(old?.id ?: UUID.randomUUID().toString().take(8), ip, at, name, model, r.getString("firmware"), r.getString("serial"), user, withContext(Dispatchers.IO) { lock(pass) }, recorder,
-            old?.live ?: devices.none { it.recorder != recorder }, channels.map { c -> old?.channels?.firstOrNull { it.number == c.number }?.name?.ifEmpty { null }?.let { c.copy(name = it) } ?: c })
+            // A recorder shows its cameras already. A recorder that comes later must show up, even if one of its cameras is then there twice.
+            old?.live ?: (recorder || devices.none { it.recorder }), channels.map { c -> old?.channels?.firstOrNull { it.number == c.number }?.name?.ifEmpty { null }?.let { c.copy(name = it) } ?: c })
+        drop(d.id)
         handles[d.id] = cam
         looks(d, r)
         refused.remove(d.id)
@@ -374,6 +406,8 @@ object Model {
         }
         devices += d
         if (myName.isEmpty() && devices.size == 1) myName = i.to
+        // The same invite with the recorder's new address, or a new one after the old one ended. Only when this one really works.
+        if (up[id] == true) devices.filter { it.guest && it.id != id && (it.user == i.user || it.ip == i.ip && refused[it.id] == "login") }.forEach { remove(it) }
         save()
     }
 
@@ -407,17 +441,34 @@ object Model {
         }
     }
 
-    /** A saved device that is gone, while something just like it answers at another address. Routers hand out new ones now and then. */
-    fun newAddress(d: Device): String? {
-        if (up[d.id] != false || ':' in d.ip || d.guest) return null
-        return found.filter { f -> devices.none { it.ip == f.ip } && (f.model == d.model || f.model.isEmpty() && f.recorder == d.recorder) }.singleOrNull()?.ip
+    /** Saved devices that are gone, but answer at another address. Routers hand out new ones now and then. */
+    val movedTo = mutableStateMapOf<String, String>()
+
+    /** Only the digital ID from the first sign-in counts, so a stranger's device is never offered. This sends no login. */
+    private suspend fun lookForMoved() {
+        movedTo.clear()
+        val others = found.filter { f -> devices.none { it.ip == f.ip } }.take(24)
+        for (d in devices.filter { up[it.id] == false && ':' !in it.ip }) {
+            val same = coroutineScope { others.map { f -> async { f.ip.takeIf { runCatching { Core.ask("same", "ip" to f.ip, "trust" to trust[d.id]) as Boolean }.getOrDefault(false) } } }.awaitAll() }.filterNotNull()
+            same.singleOrNull()?.let { movedTo[d.id] = it }
+        }
     }
 
     private var searchedOn = -1
+    private var job: Job? = null
 
+    /** One search for all who ask. It goes on when the page that started it is closed, so its result is not lost. */
     suspend fun search() {
-        if (searching) return
+        val on = network
+        suspend fun join() = (job?.takeIf { it.isActive } ?: scope.launch { searchNow() }.also { job = it }).join()
+        join()
+        if (searchedOn != on && on == network) join() // that one still looked at the network from before
+    }
+
+    private suspend fun searchNow() {
         searching = true
+        val again = searchedOn == network
+        searchedOn = network
         // Phones ignore these answers to save power unless an app asks for them.
         val lock = app.getSystemService(WifiManager::class.java).createMulticastLock("find cameras")
         try {
@@ -425,12 +476,12 @@ object Model {
             // A weak Wi-Fi loses an answer now and then, so look twice when no recorder shows up, and keep what was here a minute ago.
             for (round in 1..2) {
                 val now = (Core.ask("search", "deep" to true) as JSONArray).objects().map { Found(it.getString("ip"), it.getString("brand"), it.getString("model"), it.getString("xaddr"), it.optBoolean("recorder")) }
-                val before = if (searchedOn == network) found.filter { o -> now.none { it.ip == o.ip } } else emptyList()
-                searchedOn = network
+                val before = if (again || round == 2) found.filter { o -> now.none { it.ip == o.ip } } else emptyList()
                 found.clear()
                 found += (now + before).sortedBy { it.ip.substringAfterLast('.').toIntOrNull() ?: 0 }
                 if (found.any { it.recorder }) break
             }
+            lookForMoved()
         } catch (e: Exception) {
             message = plain(e)
         } finally {
@@ -450,6 +501,9 @@ object Model {
             m.bindProcessToNetwork(if (vpn.isEmpty()) wifi.lastOrNull() else null)
             onWifi = wifi.isNotEmpty()
             onVpn = vpn.isNotEmpty()
+            // On another Wi-Fi another device can have the same address. The next connection looks again, before it sends a login.
+            refused.filterValues { it == "changed" }.keys.toList().forEach { refused.remove(it) }
+            cuts.clear()
             network++
         }
         fun watch(set: MutableSet<Network>, vararg kinds: Int, isVpn: Boolean = false) {

@@ -41,6 +41,17 @@ pub fn follow(ctx: &Context) {
     LIGHT.store(ctx.theme() == Theme::Light, Relaxed);
 }
 
+/// People can switch moving things off in Windows (Settings, Accessibility, Visual effects). Then nothing fades here either.
+pub fn still() -> bool {
+    static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STILL.get_or_init(|| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION};
+        let mut on: i32 = 1;
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+        on == 0
+    })
+}
+
 pub fn style(ctx: &Context) {
     let mut f = FontDefinitions::default();
     let path = std::path::Path::new(&std::env::var_os("WINDIR").unwrap_or("C:\\Windows".into())).join("Fonts").join("segoeui.ttf");
@@ -59,7 +70,7 @@ pub fn style(ctx: &Context) {
             s.spacing.item_spacing = egui::vec2(8.0, 7.0);
             s.spacing.interact_size.y = 32.0;
             s.spacing.slider_width = 230.0;
-            s.animation_time = 0.16;
+            s.animation_time = if still() { 0.0 } else { 0.16 };
             let v = &mut s.visuals;
             v.panel_fill = back();
             v.window_fill = card_fill();
@@ -94,13 +105,69 @@ pub fn title(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).size(25.0).strong());
 }
 
-pub fn primary(s: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(s).color(ON_AMBER).strong()).fill(AMBER).stroke(Stroke::NONE)
+/// The one button on a page that matters most.
+pub struct Primary<'a>(&'a str, egui::Vec2);
+
+pub fn primary(s: &str) -> Primary<'_> {
+    Primary(s, egui::Vec2::ZERO)
+}
+
+impl Primary<'_> {
+    pub fn min_size(self, size: egui::Vec2) -> Self {
+        Primary(self.0, size)
+    }
+}
+
+impl egui::Widget for Primary<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let r = ui.add(egui::Button::new(RichText::new(self.0).color(ON_AMBER).strong()).fill(AMBER).stroke(Stroke::NONE).min_size(self.1));
+        feel(ui, &r, 10);
+        r
+    }
+}
+
+/// A filled button has one colour of its own, so the mouse, a press and the keyboard are shown on top of it.
+fn feel(ui: &Ui, r: &egui::Response, round: u8) {
+    let near = ui.ctx().animate_bool_with_time(r.id.with("near"), r.hovered(), 0.12);
+    if r.is_pointer_button_down_on() {
+        ui.painter().rect_filled(r.rect, round, Color32::from_black_alpha(40));
+    } else if near > 0.0 {
+        ui.painter().rect_filled(r.rect, round, Color32::from_white_alpha((46.0 * near) as u8));
+    }
+    if r.has_focus() {
+        ui.painter().rect_stroke(r.rect.expand(2.0), round + 2, Stroke::new(2.0_f32, ink()), egui::StrokeKind::Outside);
+    }
 }
 
 pub fn chip(ui: &mut Ui, text: &str, on: bool) -> bool {
     let b = egui::Button::new(RichText::new(text).color(if on { ON_AMBER } else { ink() })).corner_radius(16);
-    ui.add(if on { b.fill(AMBER).stroke(Stroke::NONE) } else { b.fill(card_fill()) }).clicked()
+    let r = ui.add(if on { b.fill(AMBER).stroke(Stroke::NONE) } else { b.fill(card_fill()) });
+    feel(ui, &r, 16);
+    r.clicked()
+}
+
+/// A text field with an edge that can be seen, and an amber one while somebody types.
+pub struct Field<'a>(egui::TextEdit<'a>);
+
+pub fn field(t: egui::TextEdit<'_>) -> Field<'_> {
+    Field(t.margin(egui::vec2(8.0, 7.0)))
+}
+
+impl egui::Widget for Field<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        ui.scope(|ui| {
+            let v = ui.visuals_mut();
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pick(0x6b737c, 0x85817a));
+            v.selection.stroke = Stroke::new(1.5_f32, accent());
+            v.selection.bg_fill = pick(0x6b4e12, 0xf7dfa8);
+            ui.add(self.0)
+        }).inner
+    }
+}
+
+/// Enter was pressed in a text field. On a button, such as Cancel, Enter presses that button and nothing else.
+pub fn entered(ui: &Ui) -> bool {
+    ui.input(|i| i.key_pressed(egui::Key::Enter)) && ui.memory(|m| m.focused().is_none())
 }
 
 pub fn card<R>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> R) -> R {

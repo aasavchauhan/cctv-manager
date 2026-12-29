@@ -1,7 +1,7 @@
 //! Signed-in video connections (RTSP), plain or encrypted, and a private local relay for players.
 use crate::log;
 use crate::net::{digest, random, read_reply, Conn, Fail};
-use crate::onvif::Camera;
+use crate::onvif::{Camera, For};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -50,10 +50,19 @@ pub fn door(cam: &Camera, profile: &str) -> Result<(u16, String), Fail> {
 
 pub fn dial(cam: &Camera, profile: &str) -> Result<Dial, Fail> {
     let (port, path) = door(cam, profile)?;
-    dial_path(cam, port, &path)
+    let r = dial_path(cam, port, &path);
+    // The address may be an old one, from before a change on the camera.
+    if matches!(r, Err(Fail::Other(_) | Fail::Offline(_))) {
+        cam.forget_stream(profile);
+    }
+    r
 }
 
 pub fn dial_path(cam: &Camera, port: u16, path: &str) -> Result<Dial, Fail> {
+    cam.careful(For::Video, || try_doors(cam, port, path))
+}
+
+fn try_doors(cam: &Camera, port: u16, path: &str) -> Result<Dial, Fail> {
     let mut last = Fail::Offline("No video connection to this camera.".into());
     // Encrypted first, and only encrypted once that has worked.
     let order: &[bool] = match cam.trust.encrypted(port) { Some(true) => &[true], Some(false) => &[false], None => &[true, false] };
@@ -94,7 +103,9 @@ fn dial_on(cam: &Camera, port: u16, path: &str, tls: bool) -> Result<Dial, Fail>
             let root = r.header("content-base").or(r.header("content-location")).unwrap_or(&url).to_string();
             Ok(Dial { conn, root, sdp: String::from_utf8_lossy(&r.body).into(), left: buf, url, ask: q, user: user.into(), pass: pass.into() })
         }
-        401 | 403 => Err(Fail::Login("The camera refused this login.".into())),
+        401 => Err(Fail::Login("The camera refused this login.".into())),
+        // The login is right, but not for this camera. The others go on.
+        403 => Err(Fail::Unsupported("This login may not watch this camera.".into())),
         s => {
             crate::log(&format!("video: answered {s}"));
             Err(Fail::Other("There is no video to show here.".into()))
@@ -146,6 +157,59 @@ fn refusal(data: &[u8]) -> Option<String> {
     (line.first()? >= &b'3').then(|| String::from_utf8_lossy(line).into())
 }
 
+/// Take one whole answer of the camera out of `buf` and write it down again cleanly. FFmpeg reads loosely, and it follows a
+/// "moved" answer to any address, so until the video starts it only gets to see what this function understood.
+fn clean_answer(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    let odd = || "an answer that makes no sense".to_string();
+    if buf.first() == Some(&b'$') {
+        return Ok(next_message(buf));
+    }
+    let Some(n) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if buf.len() > 65536 { Err(odd()) } else { Ok(None) };
+    };
+    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+    let mut lines = head.split("\r\n");
+    let first = lines.next().unwrap_or("");
+    let mut w = first.splitn(3, ' ');
+    let (kind, code, why) = (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""));
+    if !kind.starts_with("RTSP/1.") || code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(odd());
+    }
+    if code.starts_with('3') {
+        return Err(format!("\"{code}\", which leads to another address"));
+    }
+    let plain = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+    let (mut out, mut size) = (format!("RTSP/1.0 {code} {}\r\n", plain(why)), None);
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else { return Err(odd()) };
+        if !k.trim().eq_ignore_ascii_case("content-length") {
+            out += &format!("{}:{}\r\n", plain(k), plain(v));
+        } else if size.replace(v.trim().parse::<usize>().map_err(|_| odd())?).is_some() {
+            return Err(odd());
+        }
+    }
+    let size = size.unwrap_or(0);
+    if size > 1 << 20 {
+        return Err(odd());
+    }
+    if buf.len() < n + 4 + size {
+        return Ok(None);
+    }
+    if size > 0 {
+        out += &format!("Content-Length: {size}\r\n");
+    }
+    let body: Vec<u8> = buf.drain(..n + 4 + size).skip(n + 4).collect();
+    Ok(Some([out.as_bytes(), b"\r\n", &body].concat()))
+}
+
+/// The answer to FFmpeg's question what there is to see. The app asked that already, and some recorders refuse to say it twice on one connection.
+fn described(msg: &[u8], d: &Dial) -> Vec<u8> {
+    let text = String::from_utf8_lossy(msg).to_string();
+    let n = text.split("\r\n").filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("cseq")).and_then(|(_, v)| v.trim().parse::<u32>().ok()).unwrap_or(0);
+    let root: String = d.root.chars().filter(|c| !c.is_control()).collect();
+    format!("RTSP/1.0 200 OK\r\nCSeq: {n}\r\nContent-Base: {root}\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}", d.sdp.len(), d.sdp).into_bytes()
+}
+
 /// Put the real address and the login into a request from FFmpeg.
 fn sign(msg: Vec<u8>, local: &str, d: &Dial) -> Option<Vec<u8>> {
     if msg.first() == Some(&b'$') {
@@ -187,19 +251,36 @@ pub fn relay(mut d: Dial, stop: Flag) -> io::Result<String> {
 fn pump(ff: &mut TcpStream, d: &mut Dial, local: &str, key: &str, stop: &AtomicBool) -> io::Result<()> {
     let (mut inbox, mut chunk, mut trusted) = (vec![], vec![0u8; 128 * 1024], false);
     let (mut heard, mut asked) = (Instant::now(), String::new());
+    let (mut answers, mut playing) = (vec![], false);
     while !stop.load(Relaxed) {
         let mut idle = true;
         match d.conn.read(&mut chunk) {
             Ok(0) => return Ok(()),
             Ok(n) => {
                 (idle, heard) = (false, Instant::now());
-                if let Some(why) = refusal(&chunk[..n]) {
-                    log(&format!("video: camera answered \"{why}\" to {asked}"));
-                    if why.starts_with('3') {
-                        return Ok(()); // FFmpeg would follow it to another device
+                if playing {
+                    if let Some(why) = refusal(&chunk[..n]) {
+                        log(&format!("video: camera answered \"{}\" to {asked}", why));
+                    }
+                    send_all(ff, &chunk[..n], stop)?;
+                    continue;
+                }
+                answers.extend_from_slice(&chunk[..n]);
+                loop {
+                    match clean_answer(&mut answers) {
+                        Ok(None) => break,
+                        Ok(Some(m)) => {
+                            if let Some(why) = refusal(&m) {
+                                log(&format!("video: camera answered \"{}\" to {asked}", why));
+                            }
+                            send_all(ff, &m, stop)?;
+                        }
+                        Err(why) => {
+                            log(&format!("video: stopped, the camera gave {}", why));
+                            return Ok(());
+                        }
                     }
                 }
-                send_all(ff, &chunk[..n], stop)?;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
@@ -215,10 +296,19 @@ fn pump(ff: &mut TcpStream, d: &mut Dial, local: &str, key: &str, stop: &AtomicB
                         return Ok(());
                     }
                     trusted = true;
+                    if !playing && m.starts_with(b"DESCRIBE ") {
+                        send_all(ff, &described(&m, d), stop)?;
+                        continue;
+                    }
                     let Some(m) = sign(m, local, d) else { return Ok(()) };
                     if m[0] != b'$' {
                         // The address stays out of the log: some cameras put the login in it.
                         asked = String::from_utf8_lossy(&m).split(' ').next().unwrap_or("").to_string();
+                    }
+                    // FFmpeg only follows "moved" answers before this. What comes now is video, and has to be fast.
+                    if asked == "PLAY" && !playing {
+                        playing = true;
+                        send_all(ff, &std::mem::take(&mut answers), stop)?;
                     }
                     send_all(&mut d.conn, &m, stop)?;
                 }
@@ -244,6 +334,26 @@ mod tests {
     fn notices_refusals_only() {
         assert_eq!(refusal(b"RTSP/1.0 400 Bad Request\r\nCSeq: 3\r\n\r\n").unwrap(), "400 Bad Request");
         assert!(refusal(b"RTSP/1.0 200 OK\r\n\r\n").is_none() && refusal(b"$\0\0\x04abcd").is_none());
+    }
+
+    #[test]
+    fn answers_that_lead_away_are_stopped() {
+        let read = |t: &[u8]| clean_answer(&mut t.to_vec());
+        for bad in ["RTSP/1.0 302 Moved\r\nLocation: rtsp://192.0.2.1/\r\n\r\n", "RTSP/1.1 301 x\r\n\r\n", "RTSP/1.0  302 x\r\n\r\n", "RTSP/1.0 0302 x\r\n\r\n", "RTSP/1.0 200 OK\r\nContent-Length: 1\r\nContent-Length: 50\r\n\r\n",
+                    "HELLO\r\n\r\n", "\r\nRTSP/1.0 302 x\r\n\r\n", "RTSP/1.0 200 OK\r\nno colon\r\n\r\n"] {
+            assert!(read(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+        // Hidden behind a piece of video, or cut in two.
+        let mut b = b"$\0\0\x02hiRTSP/1.0 30".to_vec();
+        assert_eq!(clean_answer(&mut b).unwrap().unwrap(), b"$\0\0\x02hi");
+        assert_eq!(clean_answer(&mut b), Ok(None));
+        b.extend_from_slice(b"2 Moved\r\nLocation: rtsp://192.0.2.1/\r\n\r\n");
+        assert!(clean_answer(&mut b).is_err());
+        // Good ones pass, with their body, and one after the other. A lone line break cannot start a new line.
+        let mut b = b"RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 7;timeout=60\nRTSP/1.0 302 x\r\ncontent-length: 3\r\n\r\nv=0RTSP/1.0 401 Unauthorized\r\n\r\n".to_vec();
+        assert_eq!(String::from_utf8(clean_answer(&mut b).unwrap().unwrap()).unwrap(), "RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: 7;timeout=60RTSP/1.0 302 x\r\nContent-Length: 3\r\n\r\nv=0");
+        assert!(clean_answer(&mut b).unwrap().unwrap().starts_with(b"RTSP/1.0 401 Unauthorized"));
+        assert!(b.is_empty());
     }
 
     #[test]

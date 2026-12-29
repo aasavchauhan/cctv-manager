@@ -48,7 +48,7 @@ impl Old {
     /// Ask again at the next visit, because new video was saved meanwhile.
     pub fn leave(&mut self) {
         self.pause();
-        if self.back == 0 {
+        if self.back == 0 || matches!(self.list, Load::Failed(_)) {
             self.list = Load::Idle;
         }
     }
@@ -151,9 +151,11 @@ impl App {
         if all.is_empty() {
             let away = self.away();
             let wait = self.searching || self.devs.iter().any(|d| d.status == Status::SigningIn);
-            let (h, t) = match &away { Some(t) => ("Your recorder is out of reach", t.as_str()), None if wait => ("Looking for your recorder", "This takes a few seconds."), None => ("Add your recorder", "The recorder box keeps the old video of all cameras. Sign in to it once, and pick any day and time here.") };
-            if empty(ui, h, t, if wait || away.is_some() { "" } else { "Find my recorder" }) {
-                self.page = Page::Devices;
+            let (h, t) = match &away { Some(t) => ("Your recorder is out of reach", t.as_str()), None if wait => ("Looking for your recorder", "This takes a few seconds."),
+                None if self.silent() => ("Your recorder is not answering", "Check its power and its cable. The app keeps trying by itself."), None => ("Add your recorder", "The recorder box keeps the old video of all cameras. Sign in to it once, and pick any day and time here.") };
+            let b = if wait || away.is_some() { "" } else if self.silent() { "Try again" } else { "Find my recorder" };
+            if empty(ui, h, t, b) {
+                if b == "Try again" { self.retry(true) } else { self.page = Page::Devices }
             }
             return;
         }
@@ -170,11 +172,18 @@ impl App {
                 go = Some((*s, back));
             }
         });
-        egui::ScrollArea::horizontal().id_salt("days").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| ui.horizontal(|ui| for b in 0..=60 {
-            if chip(ui, &day_name(b), b == back) && b != back {
-                go = Some((src, b));
-            }
-        }));
+        // The wheel moves this row, too: sixty days are wider than any window.
+        ui.scope(|ui| {
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::ScrollArea::horizontal().id_salt("days").show(ui, |ui| {
+                ui.horizontal(|ui| for b in 0..=60 {
+                    if chip(ui, &day_name(b), b == back) && b != back {
+                        go = Some((src, b));
+                    }
+                });
+                ui.add_space(8.0); // for the scroll bar
+            });
+        });
         if let Some((s, b)) = go {
             self.old.choose(s, b);
             return ui.ctx().request_repaint();
@@ -218,7 +227,7 @@ impl App {
     fn old_stage(&mut self, ui: &mut Ui, list: &[Piece], h: f32) -> Option<f32> {
         let mut to = None;
         let (area, r) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h.max(160.0)), Sense::click());
-        let mut refused = None;
+        let (mut refused, mut again) = (None, false);
         let mut on = false;
         if let Some(t) = &mut self.old.tile {
             let st = t.refresh(&self.ctx);
@@ -245,6 +254,9 @@ impl App {
             if !text.is_empty() {
                 ui.painter().text(area.center(), Align2::CENTER_CENTER, text, FontId::proportional(15.0), ON_VIDEO);
             }
+            if let Load::Failed(_) = self.old.list {
+                again = ui.put(Rect::from_center_size(area.center() + Vec2::new(0.0, 40.0), Vec2::new(110.0, 32.0)), egui::Button::new("Try again")).clicked();
+            }
             if !list.is_empty() {
                 let near = ui.ctx().animate_bool_responsive(r.id, r.hovered());
                 ui.painter().circle_filled(area.center(), 32.0 + 3.0 * near, AMBER);
@@ -254,6 +266,9 @@ impl App {
                     to = Some(self.old.at);
                 }
             }
+        }
+        if again {
+            self.old.list = Load::Idle;
         }
         if let (Some(why), Some((id, _))) = (refused, self.old.src) {
             self.refused(id, why);
@@ -285,11 +300,14 @@ impl App {
                     self.old.tile = Some(t);
                 }
             }
-            if self.old.sound.as_ref().is_some_and(|s| s.silent.load(Relaxed)) && on {
-                (self.old.sound, self.old.loud) = (None, false);
-                self.note("There is no sound in this recording.", false);
+            if let (true, Some(s)) = (on, self.old.sound.take_if(|s| s.silent.load(Relaxed))) {
+                self.old.loud = false;
+                match s.why.get() {
+                    Some(why) => self.note(format!("No sound. {why}"), true),
+                    None => self.note("There is no sound in this recording.", false),
+                }
             }
-            if ui.button(if self.old.loud { "Sound off" } else { "Sound on" }).clicked() {
+            if ui.button(if self.old.loud { "Turn sound off" } else { "Turn sound on" }).clicked() {
                 self.old.loud = !self.old.loud;
                 self.old.sound = None;
                 // Start both again at the same moment, so that they fit together.
@@ -298,7 +316,7 @@ impl App {
                 }
             }
             if ui.available_width() > 300.0 {
-                ui.label(muted("Drag the ruler, or scroll on it to see more or less"));
+                ui.label(muted("Drag the ruler, or scroll on it to see more or less.")).on_hover_text("Blue: saved video. Amber: movement.");
             }
         });
         to

@@ -65,6 +65,21 @@ pub struct Data {
     /// Only used to say hello.
     pub me: String,
     pub people: Vec<Person>,
+    /// The saved cameras were there, but could not be read.
+    #[serde(skip)]
+    pub damaged: bool,
+}
+
+/// Two open copies would write over each other's settings. The first one holds this file until it ends, also when it crashes.
+/// None: another copy is open.
+pub fn only_one() -> Option<Option<std::fs::File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const IN_USE: i32 = 32;
+    match std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(dir().join("open.lock")) {
+        Ok(f) => Some(Some(f)),
+        Err(e) if e.raw_os_error() == Some(IN_USE) => None,
+        Err(_) => Some(None),
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -77,16 +92,19 @@ pub fn dir() -> PathBuf {
 impl Data {
     pub fn load() -> Data {
         let file = dir().join("settings.json");
-        let Ok(t) = std::fs::read_to_string(&file) else { return Data::default() };
-        serde_json::from_str(&t).unwrap_or_else(|_| {
+        let read = std::fs::read(&file);
+        if read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Data::default(); // the first start
+        }
+        read.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| {
             log("settings file could not be read; it was kept as settings.broken.json");
             let _ = std::fs::rename(&file, dir().join("settings.broken.json"));
-            Data::default()
+            Data { damaged: true, ..Data::default() }
         })
     }
 
-    /// Written to a second file first, so a power cut cannot leave half a file.
-    pub fn save(&self) {
+    /// Written to a second file first, so a power cut cannot leave half a file. False: it did not work.
+    pub fn save(&self) -> bool {
         let (file, tmp) = (dir().join("settings.json"), dir().join("settings.tmp"));
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
@@ -94,9 +112,11 @@ impl Data {
             f.sync_all()?;
             std::fs::rename(&tmp, &file)
         };
-        if let Err(e) = write() {
+        let r = write();
+        if let Err(e) = &r {
             log(&format!("settings were not saved: {e}"));
         }
+        r.is_ok()
     }
 
     pub fn folder(&self) -> PathBuf {
