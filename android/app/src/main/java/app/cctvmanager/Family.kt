@@ -2,11 +2,14 @@ package app.cctvmanager
 
 import android.app.Activity
 import android.app.KeyguardManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.PersistableBundle
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -68,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -239,10 +243,19 @@ private fun InviteSheet(d: Device, old: Person?, onDone: () -> Unit) {
                     Text("Let ${p.name} point their phone's camera at this picture, or send the link.", color = Soft, textAlign = TextAlign.Center)
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(Raised).padding(14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("${code.take(4)} ${code.drop(4)}", style = MaterialTheme.typography.headlineMedium.copy(letterSpacing = 3.sp))
-                        Text("Tell ${p.name} this code in a call or face to face, not in the same chat as the link.", color = Soft, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                        Text("${p.name} needs this code too. Send it another way than the link, such as in an SMS or a call.", color = Soft, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
                     }
                     Big("Send the link", Modifier.fillMaxWidth()) {
-                        context.open(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "Watch our cameras with CCTV Manager. This invite is only for ${p.name}. I will tell you the code. Open this link:\n$link"), "Send the invite"))
+                        context.open(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "Watch our cameras with CCTV Manager. This invite is only for ${p.name}. I will send you the code another way. Open this link:\n$link"), "Send the invite"))
+                    }
+                    var copied by remember { mutableStateOf(false) }
+                    if (copied) LaunchedEffect(Unit) { delay(2500); copied = false }
+                    Big(if (copied) "Copied" else "Copy the code", Modifier.fillMaxWidth(), quiet = true) {
+                        val clip = ClipData.newPlainText("Code", code)
+                        // Android then hides it in the little preview of the clipboard.
+                        clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                        copied = true
                     }
                     Note("Whoever has the link and the code can watch until you remove ${p.name} here.", icon = Icons.Rounded.Lock)
                 }

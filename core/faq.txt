@@ -44,7 +44,7 @@ Not yet. It is on our list.
 
 # Family
 ? How do I share the cameras?
-Open Family and choose "Invite someone". Send the link. Tell the person the code in a call or face to face, not in the same chat. They get their own login that can only watch.
+Open Family and choose "Invite someone". Send the link. Copy the code and send it another way, such as in an SMS or a call, not in the same chat. They get their own login that can only watch.
 
 It works on your home Wi-Fi. From anywhere else, their device needs a VPN to your home.
 ? Inviting does not work
