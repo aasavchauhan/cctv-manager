@@ -209,8 +209,8 @@ fn a_line_that_breaks_at_the_login_is_not_tried_again() {
     assert_eq!(s.refused(), 1);
     assert_eq!(kind("join", json!({"ip": "127.0.0.1", "port": 18320, "tls": true, "user": "cm_mom4", "pass": "x", "profile": "path:18321:/cam/realmonitor?channel=1&subtype=1"})), "cut");
     assert_eq!(s.refused(), 2);
-    // Nobody there at all: that is harmless, and the app may ask again.
-    assert_eq!(kind("connect", json!({"ip": "127.0.0.1", "xaddr": "https://127.0.0.1:18329/onvif/device_service", "user": "admin", "pass": "x"})), "offline");
+    // Nobody there at all: that is harmless, and the app may ask again. This address is reserved for examples; on 127.0.0.1 another program could answer.
+    assert_eq!(kind("connect", json!({"ip": "192.0.2.1", "xaddr": "https://192.0.2.1/onvif/device_service", "user": "admin", "pass": "x"})), "offline");
 }
 
 /// The password was changed on the recorder while the app was in the background. Then all its cameras open at once.
