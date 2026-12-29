@@ -3,10 +3,12 @@
 //! Everything goes through one function: a name and a JSON text go in, a JSON text comes out.
 //! Only video uses a second, faster way: `next` writes pictures straight into the app's buffer.
 use camcore::media::{Session, Stopper};
+use camcore::invite::{Invite, Seat};
 use camcore::net::Fail;
 use camcore::onvif::{now, Camera, Clock, Network};
+use camcore::trust::Trust;
 use camcore::xml::{El, TT};
-use camcore::{family, find, recordings, rtsp};
+use camcore::{family, find, invite, mic, recordings, rtsp};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use jni::objects::{JByteBuffer, JClass, JLongArray, JString};
 use jni::sys::{jint, jlong, jstring};
@@ -15,6 +17,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 type Res<T> = Result<T, Fail>;
 
@@ -36,7 +39,23 @@ fn state() -> &'static State {
     S.get_or_init(State::default)
 }
 
+/// Times also go to the phone's own log, because the app's log is closed to developers in a release. They hold no names.
+#[cfg(target_os = "android")]
+fn show(line: &str) {
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(level: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+    }
+    if let Ok(t) = std::ffi::CString::new(line) {
+        unsafe { __android_log_write(4, c"cctv".as_ptr(), t.as_ptr()) };
+    }
+}
+
 fn note(line: &str) {
+    #[cfg(target_os = "android")]
+    if line.starts_with("slow: ") || line.starts_with("connected in ") {
+        show(line);
+    }
     let mut l = state().log.lock().unwrap();
     if l.len() > 200 {
         l.remove(0);
@@ -129,35 +148,25 @@ fn set_encoder(c: &Camera, a: &Value) -> Res<Value> {
     c.set_encoder(&e).map(|_| json!({}))
 }
 
-/// Invites carry the video address itself, as "path:554:/cam/realmonitor?channel=1&subtype=0".
-fn direct(profile: &str) -> Option<(u16, &str)> {
-    let (port, path) = profile.strip_prefix("path:")?.split_once(':')?;
-    Some((port.parse().ok()?, path))
+/// What the app knows about this device from before.
+fn trust(a: &Value) -> Trust {
+    Trust::from_text(text(a, "trust"))
 }
 
-fn port_of(c: &Camera, profile: &str) -> Res<u16> {
-    match direct(profile) {
-        Some((port, _)) => Ok(port),
-        None if profile.is_empty() => Ok(554),
-        None => Ok(c.stream(profile)?.0),
-    }
-}
-
-/// Sign in with an invite. Accounts made for the family often may not use the settings part (ONVIF), so do not touch it.
-fn join(a: &Value) -> Res<Value> {
-    let c = Camera::direct(text(a, "ip"), a["port"].as_u64().unwrap_or(443) as u16, a["tls"].as_bool().unwrap_or(true), text(a, "user"), text(a, "pass"));
-    match c.get("/cgi-bin/magicBox.cgi?action=getDeviceType") {
-        Ok(_) => {}
-        // Not every account may ask this. Video decides then.
-        Err(Fail::Unsupported(_) | Fail::Other(_)) => {
-            let (port, path) = direct(text(a, "profile")).ok_or_else(|| Fail::Other("This invite is not complete.".into()))?;
-            rtsp::dial_path(&c, port, path)?;
-        }
-        Err(e) => return Err(e),
-    }
+fn keep(c: Camera) -> i64 {
     let id = state().last.fetch_add(1, Relaxed) + 1;
     state().cams.lock().unwrap().insert(id, Arc::new(c));
-    Ok(json!({"cam": id, "near": find::nearby(text(a, "ip"))}))
+    id
+}
+
+fn join(a: &Value) -> Res<Value> {
+    let door = (a["port"].as_u64().unwrap_or(443) as u16, a["tls"].as_bool().unwrap_or(true));
+    let c = family::join(text(a, "ip"), door, text(a, "user"), text(a, "pass"), text(a, "profile"), &trust(a))?;
+    Ok(json!({"near": find::nearby(text(a, "ip")), "trust": c.trust.text(), "cam": keep(c)}))
+}
+
+fn read_invite(a: &Value) -> Res<Invite> {
+    Invite::read(text(a, "link")).ok_or_else(|| Fail::Other("This is not a complete invite.".into()))
 }
 
 fn play(a: &Value) -> Res<Value> {
@@ -166,20 +175,16 @@ fn play(a: &Value) -> Res<Value> {
         Some(t) => {
             let path = recordings::address(a["channel"].as_u64().unwrap_or(1) as u32, t).ok_or_else(|| Fail::Other("This time is not valid.".into()))?;
             // Old video comes from the same door as live video.
-            rtsp::dial_path(&c, port_of(&c, text(a, "profile"))?, &path)?
+            rtsp::dial_path(&c, rtsp::door(&c, text(a, "profile"))?.0, &path)?
         }
-        None => match direct(text(a, "profile")) {
-            Some((port, path)) => rtsp::dial_path(&c, port, path)?,
-            None => rtsp::dial(&c, text(a, "profile"))?,
-        },
+        None => rtsp::dial(&c, text(a, "profile"))?,
     };
     let s = Session::open(d, a["sound"].as_bool().unwrap_or(false))?;
     let track = |t: &camcore::media::Track| json!({"mime": t.kind.mime(), "clock": t.clock, "channels": t.channels, "setup": B64.encode(&t.setup)});
-    let out = json!({"video": track(&s.video), "sound": s.sound.as_ref().map(track)});
+    let mut out = json!({"video": track(&s.video), "sound": s.sound.as_ref().map(track), "trust": c.trust.text()});
     let id = state().last.fetch_add(1, Relaxed) + 1;
     let open = Open { stop: s.stopper()?, session: Mutex::new(s) };
     state().streams.lock().unwrap().insert(id, Arc::new(open));
-    let mut out = out;
     out["stream"] = json!(id);
     Ok(out)
 }
@@ -200,23 +205,43 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
             let up = find::answering(ips.iter().enumerate().map(|(i, ip)| (i as u64, ip.clone(), String::new())).collect());
             json!(ips.iter().enumerate().map(|(i, ip)| json!({"ip": ip, "up": up.contains(&(i as u64)), "near": find::nearby(ip.split(':').next().unwrap_or(""))})).collect::<Vec<_>>())
         }
+        "same" => json!(camcore::net::same_device(&trust(a), text(a, "ip"))),
         "connect" => {
-            let c = Camera::connect(text(a, "ip"), text(a, "xaddr"), text(a, "user"), text(a, "pass"))?;
-            let (i, ch) = (c.info()?, c.channels()?);
-            let id = state().last.fetch_add(1, Relaxed) + 1;
-            state().cams.lock().unwrap().insert(id, Arc::new(c));
-            json!({"cam": id, "near": find::nearby(text(a, "ip")), "recorder": find::is_recorder(&i.model) || ch.len() > 1, "maker": i.maker, "model": i.model, "firmware": i.firmware, "serial": i.serial,
+            let c = Camera::connect(text(a, "ip"), text(a, "xaddr"), text(a, "user"), text(a, "pass"), &trust(a))?;
+            let (i, ch) = std::thread::scope(|t| {
+                let i = t.spawn(|| c.info());
+                let ch = c.channels();
+                (i.join().unwrap_or_else(|_| Err(Fail::Other("Something went wrong in the app.".into()))), ch)
+            });
+            let (i, ch) = (i?, ch?);
+            json!({"trust": c.trust.text(), "cam": keep(c), "near": find::nearby(text(a, "ip")), "recorder": find::is_recorder(&i.model) || ch.len() > 1, "maker": i.maker, "model": i.model, "firmware": i.firmware, "serial": i.serial,
                 "channels": ch.iter().map(|c| json!({"source": c.source, "vsc": c.vsc, "streams": c.streams.iter().map(|s| json!({"profile": s.profile, "encoder": s.encoder, "w": s.w, "h": s.h})).collect::<Vec<_>>()})).collect::<Vec<_>>()})
         }
         "join" => join(a)?,
-        "members" => json!(family::members(&*cam(a)?)?.iter().map(|m| json!({"name": m.name, "memo": m.memo, "admin": m.admin, "online": m.online})).collect::<Vec<_>>()),
-        "logins" => json!(family::logins(&*cam(a)?, text(a, "from"), text(a, "to"))?.iter().map(|l| json!({"user": l.user, "time": l.time})).collect::<Vec<_>>()),
+        "members" => json!(family::members(&*cam(a)?)?.iter().map(|m| json!({"name": m.name, "memo": m.memo, "admin": m.admin})).collect::<Vec<_>>()),
         "invite" => {
             let c = cam(a)?;
-            family::add(&c, text(a, "user"), text(a, "pass"), text(a, "memo"))?;
+            let (user, pass) = family::invite(&c, text(a, "name"))?;
             let (port, tls) = c.web().unwrap_or((443, true));
-            json!({"port": port, "tls": tls, "rtsp": port_of(&c, text(a, "profile"))?})
+            json!({"user": user, "pass": pass, "port": port, "tls": tls, "rtsp": rtsp::door(&c, text(a, "profile"))?.0})
         }
+        "make_link" => {
+            let num = |k: &str| a[k].as_u64().unwrap_or(0) as u16;
+            let i = Invite { name: text(a, "name").into(), host: text(a, "ip").into(), port: num("port"), tls: a["tls"].as_bool().unwrap_or(true), rtsp: num("rtsp"), user: text(a, "user").into(), to: text(a, "to").into(), trust: text(a, "trust").into(),
+                cameras: a["cameras"].as_array().into_iter().flatten().map(|c| { let n = |k: &str| c[k].as_u64().unwrap_or(0) as u32; Seat { number: n("number"), name: text(c, "name").into(), w: n("w"), h: n("h") } }).collect(), ..Default::default() };
+            // A new link with a longer code would hold the same password as the old link, so it would not lock that one.
+            if text(a, "code").len() == 6 {
+                return Err(Fail::Other("This invite was made with an older version. Remove this person and invite them again.".into()));
+            }
+            let code = Some(text(a, "code").to_string()).filter(|c| c.len() == 8).unwrap_or_else(invite::new_code);
+            json!({"link": i.link(text(a, "pass"), &code), "code": code})
+        }
+        "read_link" => {
+            let i = read_invite(a)?;
+            json!({"name": i.name, "ip": i.host, "port": i.port, "tls": i.tls, "user": i.user, "to": i.to, "trust": i.trust, "digits": i.digits,
+                "cameras": i.cameras.iter().map(|c| json!({"number": c.number, "name": c.name, "w": c.w, "h": c.h, "main": i.profile(c.number, false), "small": i.profile(c.number, true)})).collect::<Vec<_>>()})
+        }
+        "open_link" => json!(read_invite(a)?.open(text(a, "code"))?),
         "uninvite" => family::remove(&*cam(a)?, text(a, "user")).map(done)?,
         "qr" => {
             let q = qrcode::QrCode::with_error_correction_level(text(a, "text"), qrcode::EcLevel::L).map_err(|_| Fail::Other("This text is too long for a QR code.".into()))?;
@@ -235,6 +260,11 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
         "set_picture" => set_picture(&*cam(a)?, text(a, "source"), &a["set"])?,
         "encoder" => encoder(&*cam(a)?, text(a, "id"))?,
         "set_encoder" => set_encoder(&*cam(a)?, a)?,
+        "mic" => {
+            let m = mic::mic(&*cam(a)?, a["channel"].as_u64().unwrap_or(1) as u32)?;
+            json!({"on": m.on, "volume": m.volume})
+        }
+        "set_mic" => mic::set_mic(&*cam(a)?, a["channel"].as_u64().unwrap_or(1) as u32, a["on"].as_bool(), a["volume"].as_f64().map(|v| v.round() as u8)).map(done)?,
         "texts" => json!(cam(a)?.texts(text(a, "vsc"))?.iter().filter(|e| e.str("TextString/Type") == "Plain").map(|e| e.str("TextString/PlainText")).collect::<Vec<_>>()),
         "set_text" => {
             let c = cam(a)?;
@@ -269,6 +299,7 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
             c.set_clock(&Clock { auto, server, ..old.clone() }).map(done)?
         }
         "restart" => cam(a)?.restart().map(done)?,
+        "help" => json!(camcore::help("a").iter().map(|(t, l)| json!({"title": t, "list": l.iter().map(|(q, a)| json!({"q": q, "a": a})).collect::<Vec<_>>()})).collect::<Vec<_>>()),
         "names" => json!(recordings::names(&*cam(a)?)?),
         "recordings" => json!(recordings::day(&*cam(a)?, a["channel"].as_u64().unwrap_or(1) as u32, text(a, "day"))?.iter().map(|p| json!({"start": p.start, "end": p.end, "motion": p.motion})).collect::<Vec<_>>()),
         "log" => json!(std::mem::take(&mut *state().log.lock().unwrap())),
@@ -276,14 +307,18 @@ pub fn run(op: &str, a: &Value) -> Res<Value> {
     })
 }
 
-/// The answer, or {"error": "...", "kind": "login" | "offline" | "unsupported" | "other"}.
+/// The answer, or {"error": "...", "kind": "login" | "offline" | "cut" | "unsupported" | "changed" | "other"}.
 pub fn answer(op: &str, args: &str) -> String {
     let a = serde_json::from_str(args).unwrap_or(Value::Null);
+    let began = Instant::now();
     let r = std::panic::catch_unwind(|| run(op, &a)).unwrap_or_else(|_| Err(Fail::Other("Something went wrong in the app.".into())));
+    if began.elapsed().as_millis() > 1000 && op != "search" {
+        note(&format!("slow: {op} took {} ms", began.elapsed().as_millis()));
+    }
     match r {
         Ok(v) => json!({ "ok": v }).to_string(),
         Err(e) => {
-            let kind = match e { Fail::Login(_) => "login", Fail::Offline(_) => "offline", Fail::Unsupported(_) => "unsupported", Fail::Other(_) => "other" };
+            let kind = match e { Fail::Login(_) => "login", Fail::Offline(_) => "offline", Fail::Cut(_) => "cut", Fail::Unsupported(_) => "unsupported", Fail::Changed(_) => "changed", Fail::Other(_) => "other" };
             note(&format!("{op}: {e}"));
             json!({"error": e.to_string(), "kind": kind}).to_string()
         }

@@ -1,7 +1,7 @@
 //! Runs the real camera code against tests/sim/fake_camera.py. Start it with tests/run.sh.
 use crate::net::Fail;
 use crate::onvif::{Camera, Clock};
-use crate::video::{photo, Player, Recorder, State};
+use crate::video::{photo, Player, Recorder, Source, State};
 use eframe::egui::Context;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PASS: &str = "p@ss w/rd#1";
+
+fn live(cam: Arc<Camera>, profile: &str) -> Source {
+    Source { cam, profile: profile.into(), old: None }
+}
 
 struct Sim(Child, Arc<Mutex<Vec<String>>>, u16);
 
@@ -39,7 +43,7 @@ impl Sim {
         self.1.lock().unwrap().iter().filter(|l| l.contains(what)).count()
     }
     fn open(&self, pass: &str) -> Result<Camera, Fail> {
-        Camera::connect("127.0.0.1", &format!("https://127.0.0.1:{}/onvif/device_service", self.2), "admin", pass)
+        Camera::connect("127.0.0.1", &format!("https://127.0.0.1:{}/onvif/device_service", self.2), "admin", pass, &Default::default())
     }
 }
 
@@ -122,18 +126,17 @@ fn a_wrong_password_is_tried_only_once() {
     let bad = sim.open("nope").unwrap();
     assert!(matches!(bad.info(), Err(Fail::Login(_))));
     assert_eq!(sim.count("refused"), 1);
-    // Video with a password that stopped working: refuse once, then stay quiet.
-    let p = Player::start(Arc::new(bad), "P0_0".into(), (320, 180), Context::default());
-    assert!(until(8, || p.state() == State::Refused));
-    let n = sim.count("refused");
+    // Video with the same password does not even ask: the camera has said no already.
+    let p = Player::start(live(Arc::new(bad), "P0_0"), (320, 180), Context::default());
+    assert!(until(8, || p.state() == State::Refused("login")));
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!((sim.count("refused"), n), (2, 2));
+    assert_eq!(sim.count("refused"), 1);
 }
 
 fn watch(port: u16, extra: &[&str]) {
     let sim = Sim::start(port, extra);
     let cam = Arc::new(sim.open(PASS).unwrap());
-    let p = Player::start(cam.clone(), "P0_0".into(), (640, 360), Context::default());
+    let p = Player::start(live(cam.clone(), "P0_0"), (640, 360), Context::default());
     let (mut frames, mut colors) = (0, std::collections::HashSet::new());
     assert!(until(12, || {
         if let Some(f) = p.take() {
@@ -184,7 +187,7 @@ fn many(port: u16, extra: &[&str]) {
     let cam = Arc::new(sim.open(PASS).unwrap());
     let mut late = vec![];
     for round in 0..6 {
-        let ps: Vec<_> = (0..4).map(|_| Player::start(cam.clone(), "P0_1".into(), (320, 180), Context::default())).collect();
+        let ps: Vec<_> = (0..4).map(|_| Player::start(live(cam.clone(), "P0_1"), (320, 180), Context::default())).collect();
         for p in &ps {
             let mut waited = false;
             assert!(until(12, || {

@@ -41,35 +41,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-
-/** Questions people really ask. Keep the short version in docs/index.html in step. */
-private val QUESTIONS = listOf(
-    "Getting started" to listOf(
-        "The app does not find my cameras" to "Check that your phone is on the same Wi-Fi as the cameras, and that the recorder is switched on. A guest Wi-Fi often keeps devices apart, so use the main one.\n\nStill nothing? Choose \"Type the address\". You can find the address in the recorder's own menu under Network, or in your router's list of devices. It looks like 192.168.0.100.",
-        "Which password do I need?" to "The password of the recorder, not the one of your Wi-Fi. It is the same one you type on the screen that is connected to the recorder. The person who installed the cameras usually chose it.",
-        "I do not know the password" to "Ask the person who installed the cameras. Most recorders also have \"Forgot password\" on their own screen. The app cannot read or reset it.",
-        "It says the password is wrong, but it is right" to "Check capital letters and the user name, which is usually admin. After a few wrong tries most devices lock themselves for about half an hour, even for the right password. Wait, then try once more.\n\nHikvision needs a separate user that you add under ONVIF.",
-    ),
-    "Watching" to listOf(
-        "Can I watch when I am not at home?" to "Yes, with a VPN to your home. Many routers have one built in, often called WireGuard or OpenVPN. Switch it on when you are away, and the app works as if you were at home.\n\nPlease do not open your cameras to the internet without a VPN. That is how cameras get broken into.",
-        "The video stops or is slow" to "Go closer to the Wi-Fi router and try again. In full view, tap HD to switch to the smaller picture. Wi-Fi extenders often make video slower.",
-        "One camera stays black" to "The recorder gets no picture from that camera. Check its power and its cable. If the camera works on the recorder's own screen, use \"Share problem report\" in Settings.",
-        "Where are my photos and videos?" to "In your phone's gallery, in the album \"CCTV Manager\".",
-        "Why are there no old recordings?" to "Only recorders keep old video, and the app can read it from CP PLUS and Dahua recorders for now. If a day is empty, the recorder did not record, or its disk was full and it wrote over that day.",
-        "Can the app tell me when something moves?" to "Not yet. It is on our list.",
-    ),
-    "Family" to listOf(
-        "How do I share the cameras?" to "Open Family and tap \"Invite someone\". Send the link, and tell the person the 6-digit code yourself. They get their own login that can only watch.",
-        "What can I see about them?" to "When each person last watched, and their visits of the last 30 days. The recorder keeps this list. The invite tells them about it.",
-        "Someone should not watch any more" to "Open Family, tap the name and choose \"Remove\". It works at once.",
-        "A phone was lost or stolen" to "If it belonged to a family member, remove that person under Family. If it was yours, change the password on the recorder.",
-    ),
-    "The app" to listOf(
-        "Does the app send my video or password anywhere?" to "No. It talks only to your own cameras. There is no account with us and no cloud, so there is nothing we could see.",
-        "What does it cost?" to "Nothing. There are no ads and no subscription. The app is made by volunteers.",
-        "I have a new phone" to "Install the app there and sign in again with the recorder password. On the old phone, open Settings, tap your profile and choose \"Sign out on this phone\".",
-    ),
-)
+import org.json.JSONArray
 
 @Composable
 private fun Page(title: String, onBack: () -> Unit, content: @Composable () -> Unit) {
@@ -84,11 +56,17 @@ private fun Page(title: String, onBack: () -> Unit, content: @Composable () -> U
 }
 
 @Composable
-fun HelpScreen(onBack: () -> Unit) = Page("Help", onBack) {
+fun HelpScreen(onBack: () -> Unit) = Page("FAQs", onBack) {
     var brands by remember { mutableStateOf(false) }
+    // The questions are in core/faq.txt, so both apps give the same answers.
+    val questions by produceState(emptyList<Pair<String, List<Pair<String, String>>>>()) {
+        value = try {
+            (Core.ask("help") as JSONArray).objects().map { s -> s.getString("title") to s.getJSONArray("list").objects().map { it.getString("q") to it.getString("a") } }
+        } catch (e: Exception) { plain(e); emptyList() }
+    }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 8.dp, bottom = 28.dp), Arrangement.spacedBy(24.dp)) {
         Big("Which cameras work?", Modifier.fillMaxWidth(), quiet = true) { brands = true }
-        QUESTIONS.forEach { (title, list) -> Group(title) { list.forEach { (q, a) -> Question(q, a) } } }
+        questions.forEach { (title, list) -> Group(title, grows = false) { list.forEach { (q, a) -> Question(q, a) } } }
     }
     if (brands) BrandsSheet { brands = false }
 }

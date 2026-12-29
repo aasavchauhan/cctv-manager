@@ -5,6 +5,7 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -35,11 +36,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoneyOff
 import androidx.compose.material.icons.rounded.Videocam
@@ -53,11 +52,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +66,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -81,10 +80,9 @@ private const val INVITED = 4
 
 /** The first minutes with the app: find the recorder, type one password, watch. */
 @Composable
-fun Welcome(onFamily: () -> Unit, onHelp: () -> Unit, onDone: () -> Unit) {
-    var step by rememberSaveable { mutableIntStateOf(HELLO) }
+fun Welcome(step: Int, onStep: (Int) -> Unit, onFamily: () -> Unit, onHelp: () -> Unit, onDone: () -> Unit) {
     var chosen by remember { mutableStateOf(Found("", "", "", "")) }
-    fun back() { step = if (step == PASSWORD) FIND else HELLO }
+    fun back() = onStep(if (step == PASSWORD) FIND else HELLO)
     BackHandler(step in listOf(FIND, PASSWORD, INVITED)) { back() }
 
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
@@ -92,16 +90,16 @@ fun Welcome(onFamily: () -> Unit, onHelp: () -> Unit, onDone: () -> Unit) {
             if (step in listOf(FIND, PASSWORD, INVITED)) IconButton(::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
             Spacer(Modifier.weight(1f))
             if (step in FIND..READY) Row(Modifier.padding(end = 20.dp), Arrangement.spacedBy(6.dp)) {
-                for (i in FIND..READY) Box(Modifier.width(if (i == step) 28.dp else 10.dp).height(6.dp).clip(RoundedCornerShape(3.dp)).background(if (i <= step) Amber else Line))
+                for (i in FIND..READY) Box(Modifier.width(animateDpAsState(if (i == step) 28.dp else 10.dp, label = "step").value).height(6.dp).clip(RoundedCornerShape(3.dp)).background(if (i <= step) Amber else Line))
             }
         }
-        AnimatedContent(step, Modifier.weight(1f), { (slideInHorizontally(tween(260)) { it / 6 } + fadeIn(tween(260))) togetherWith fadeOut(tween(120)) }, label = "step") { s ->
+        AnimatedContent(step, Modifier.weight(1f), { val way = if (targetState > initialState) 1 else -1; (slideInHorizontally(tween(Motion.NORMAL)) { way * it / 6 } + fadeIn(tween(Motion.NORMAL))) togetherWith fadeOut(tween(Motion.FAST)) }, label = "step") { s ->
             when (s) {
-                HELLO -> Hello({ step = FIND }, { step = INVITED })
-                FIND -> Find(onHelp) { chosen = it; step = PASSWORD }
-                PASSWORD -> Password(chosen) { step = READY }
+                HELLO -> Hello({ onStep(FIND) }, { onStep(INVITED) })
+                FIND -> Find(onHelp) { chosen = it; onStep(PASSWORD) }
+                PASSWORD -> Password(chosen) { onStep(READY) }
                 READY -> Ready(onFamily, onDone)
-                else -> Paste { Model.invite = it }
+                else -> Step("Join with an invite", "Tap the link you got, or point your phone's camera at the QR code. You can also paste the link here.", buttons = {}) { PasteInvite { Model.invite = it } }
             }
         }
     }
@@ -154,7 +152,7 @@ private fun Hello(onStart: () -> Unit, onInvite: () -> Unit) = Column(Modifier.f
         Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
             Point(Icons.Rounded.VpnKey, "One password", "Sign in to your recorder once and see every camera.")
             Point(Icons.Rounded.Lock, "Private", "No cloud. Your password stays on this phone.")
-            Point(Icons.Rounded.MoneyOff, "Free", "No ads, no subscription. Anyone can read the code.")
+            Point(Icons.Rounded.MoneyOff, "Free", "No ads, no subscription. Anyone can check how it is made.")
         }
         Spacer(Modifier.height(20.dp))
     }
@@ -187,6 +185,7 @@ private fun Find(onHelp: () -> Unit, onChoose: (Found) -> Unit) {
             recorders.isNotEmpty() -> "The recorder is the box that all your cameras are connected to. Sign in to it, and you have them all."
             single.isNotEmpty() -> "Choose one to sign in. You can use the same login for the others."
             !Model.onWifi && !Model.onVpn -> "Your phone is not on Wi-Fi right now. Join the one that your cameras use."
+            Model.onVpn -> "A VPN is on, and it can hide your cameras. Turn it off for now and search again, or type the address."
             else -> "Is your phone on the same Wi-Fi as the cameras? Is the recorder switched on?"
         },
         buttons = {
@@ -233,31 +232,31 @@ private fun Ready(onFamily: () -> Unit, onDone: () -> Unit) {
             if (d.recorder && !guest) Big("Invite my family", Modifier.fillMaxWidth(), quiet = true, onClick = onFamily)
         },
     ) {
-        d.channels.indices.chunked(2).forEach { pair ->
+        // Not all at once: a recorder with 16 cameras would send 16 videos to this one page.
+        d.channels.indices.take(4).chunked(2).forEach { pair ->
             Row(Modifier.padding(bottom = 10.dp), Arrangement.spacedBy(10.dp)) {
                 pair.forEach { i ->
                     val player = remember(d.id, i) { Player(app, Source(d, i, hd = false)) }
-                    Night { Box(Modifier.weight(1f).aspectRatio(16 / 9f).clip(RoundedCornerShape(12.dp)).background(Card)) { Video(player, Modifier.matchParentSize()); Cover(player) {} } }
+                    Night { Box(Modifier.weight(1f).aspectRatio(16 / 9f).clip(RoundedCornerShape(12.dp)).background(Card)) { Video(player, Modifier.matchParentSize()); Cover(player, small = true) {} } }
                 }
                 if (pair.size == 1 && d.channels.size > 1) Spacer(Modifier.weight(1f))
             }
         }
+        if (d.channels.size > 4) Text("and ${d.channels.size - 4} more in Live", color = Soft, style = MaterialTheme.typography.bodyMedium)
         Spacer(Modifier.height(10.dp))
         if (d.channels.size > 1) Names(d)
         Spacer(Modifier.height(10.dp))
     }
 }
 
+/** For people who got the link in a place where a tap does not open the app. */
 @Composable
-private fun Paste(onRead: (Invite) -> Unit) {
+fun PasteInvite(onRead: (Invite) -> Unit) = Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     var text by remember { mutableStateOf("") }
     var bad by remember { mutableStateOf(false) }
-    Step("Join with an invite", "Tap the link you got, or point your phone's camera at the QR code. You can also paste the link here.", buttons = {
-        Big("Continue", Modifier.fillMaxWidth(), text.isNotBlank()) { Invite.read(text)?.let(onRead) ?: run { bad = true } }
-    }) {
-        OutlinedTextField(text, { text = it; bad = false }, Modifier.fillMaxWidth(), label = { Text("Invite link") }, maxLines = 4)
-        if (bad) Note("This is not a complete invite link. Copy the whole message and try again.", Modifier.padding(top = 12.dp), Bad)
-    }
+    OutlinedTextField(text, { text = it; bad = false }, Modifier.fillMaxWidth(), label = { Text("Invite link") }, maxLines = 4)
+    if (bad) Note("This is not a complete invite link. Copy the whole message and try again.", color = Bad)
+    Big("Continue", Modifier.fillMaxWidth(), text.isNotBlank()) { Invite.read(text)?.let(onRead) ?: run { bad = true } }
 }
 
 /** Someone opened an invite. */
@@ -266,32 +265,39 @@ fun Join(i: Invite, onDone: () -> Unit, onCancel: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var problem by remember { mutableStateOf<String?>(null) }
     var code by remember { mutableStateOf("") }
-    val known = Model.devices.any { it.guest && it.user == i.user && it.ip == i.ip }
-    BackHandler(!busy, onCancel)
+    val known = Model.devices.firstOrNull { it.guest && it.user == i.user && it.ip == i.ip && Model.refused[it.id] == null }
+    // The names in the link come from whoever made it, so nothing of it is shown before the code fits.
+    BackHandler { if (!busy) onCancel() }
     Box(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding()) {
-        Step(if (i.to.isEmpty()) "You're invited" else "Welcome, ${i.to}", if (known) "You have already joined ${i.name}." else "You can watch ${i.channels.size} cameras: ${i.channels.joinToString(", ")}.", buttons = {
-            if (known) Big("Watch", Modifier.fillMaxWidth(), onClick = onDone)
+        Step("You have an invite", if (known != null) "You have already joined ${known.name}." else "Someone shared their cameras with you. Type the code that they told you.", buttons = {
+            if (known != null) Big("Watch", Modifier.fillMaxWidth(), onClick = onDone)
             else {
-                Big(if (busy) "Joining" else "Join", Modifier.fillMaxWidth(), code.length == 6, busy) {
+                Big(if (busy) "Joining" else "Join", Modifier.fillMaxWidth(), code.length == i.length, busy) {
                     busy = true
                     problem = null
                     Model.scope.launch {
-                        try { Model.join(i, code); onDone() } catch (e: Exception) { problem = plain(e) }
+                        try {
+                            Model.join(i, code)
+                            Model.message = (if (i.to.isEmpty()) "Welcome! " else "Welcome, ${i.to}! ") + "You can watch ${if (i.cameras.size == 1) "1 camera" else "${i.cameras.size} cameras"}."
+                            onDone()
+                        } catch (e: Exception) { problem = plain(e) }
                         busy = false
                     }
                 }
                 Big("Not now", Modifier.fillMaxWidth(), !busy, quiet = true, onClick = onCancel)
             }
         }) {
-            if (!known) {
-                OutlinedTextField(code, { t -> code = t.filter { it.isDigit() }.take(6); problem = null }, Modifier.fillMaxWidth(), label = { Text("6-digit code") }, singleLine = true,
-                    supportingText = { Text("The person who invited you can see it in their app.") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword))
+            if (known == null) {
+                // Up to 8 also for old links with 6 digits: people who got a new code for an old link must see what is wrong.
+                OutlinedTextField(code, { t -> code = t.filter { it.isLetterOrDigit() }.uppercase().take(8); problem = null }, Modifier.fillMaxWidth(), label = { Text(if (i.length == 6) "Code with 6 digits" else "Code with 8 letters and digits") }, singleLine = true,
+                    supportingText = { Text("The person who invited you can see it in their app.") }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Characters, autoCorrectEnabled = false))
+                if (i.length == 6 && (code.length > 6 || code.any { it.isLetter() })) Note("This is an old link, and its code has 6 digits. Your code belongs to a newer link. Ask for the link again and open that one.", Modifier.padding(top = 12.dp), Bad)
                 problem?.let { Note(it, Modifier.padding(top = 12.dp), Bad) }
                 Spacer(Modifier.height(26.dp))
             }
             Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Point(Icons.Rounded.Videocam, "Watch only", "Live and old video. You cannot change or delete anything.")
-                Point(Icons.Rounded.Group, "The owner can see when you watch", "The recorder keeps a list of who signed in and when.")
+                Point(Icons.Rounded.Lock, "Only for you", "The login in this invite is yours. The owner can take it back at any time.")
                 Point(Icons.Rounded.VpnKey, "At home, or with their VPN", "The cameras answer only on their own Wi-Fi, or through a VPN to it.")
             }
         }

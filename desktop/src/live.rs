@@ -1,11 +1,15 @@
 //! Live view: all cameras in a grid, or one camera in full quality with zoom.
-use crate::app::{App, Dev, Status};
+use crate::app::{App, Dev, Page, Status};
+use crate::home::{save_picture, still_file, write_picture};
 use crate::theme::*;
 use crate::onvif::Stream;
-use crate::video::{fit, photo, Player, Recorder, State};
-use eframe::egui::{self, Align, Color32, Context, FontId, Layout, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
+use camcore::net::Fail;
+use crate::video::{fit, photo, Player, Recorder, Sound, State};
+use eframe::egui::{self, Align, Color32, ColorImage, Context, FontId, Layout, Pos2, Rect, RichText, Sense, TextureHandle, TextureOptions, Ui, Vec2};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 type Source = (u64, usize);
 
@@ -20,25 +24,59 @@ pub struct Tile {
     tex: Option<TextureHandle>,
     /// Another tile's picture, shown until this one has its own.
     stand_in: Option<TextureHandle>,
+    last: Option<Arc<ColorImage>>,
+    /// Where Home finds the last picture, and when it was saved.
+    keep: Option<(PathBuf, Option<Instant>)>,
+    /// When the first picture came, for a soft start, and when the newest was drawn.
+    since: Option<Instant>,
+    drawn: Instant,
 }
 
 impl Tile {
-    pub fn start(d: &Dev, ch: usize, big: bool, ctx: &Context) -> Option<Tile> {
-        let (cam, streams) = (d.cam.clone()?, &d.channels.get(ch)?.streams);
+    fn make(d: &Dev, ch: usize, big: bool, from: Option<String>, ctx: &Context) -> Option<Tile> {
+        let streams = &d.channels.get(ch)?.streams;
         let s = if big { streams.first()? } else { streams.last()? };
         let size = fit(true_width(s, streams.first()?), s.h, if big { (2560, 1440) } else { (960, 720) });
-        Some(Tile { player: Player::start(cam, s.profile.clone(), size, ctx.clone()), tex: None, stand_in: None })
+        Some(Tile { player: Player::start(d.source(ch, big, from)?, size, ctx.clone()), tex: None, stand_in: None, last: None, keep: None, since: None, drawn: Instant::now() })
+    }
+
+    pub fn start(d: &Dev, ch: usize, big: bool, ctx: &Context) -> Option<Tile> {
+        let t = Self::make(d, ch, big, None, ctx)?;
+        Some(Tile { keep: Some((still_file(d, ch), None)), ..t })
+    }
+
+    /// Old video from a moment like "2026-12-28 10:15:30".
+    pub fn old(d: &Dev, ch: usize, from: &str, ctx: &Context) -> Option<Tile> {
+        Self::make(d, ch, true, Some(from.into()), ctx)
     }
 
     pub fn refresh(&mut self, ctx: &Context) -> State {
         if let Some(img) = self.player.take() {
+            let img = Arc::new(img);
             match &mut self.tex {
-                Some(t) => t.set(img, TextureOptions::LINEAR),
-                None => self.tex = Some(ctx.load_texture("video", img, TextureOptions::LINEAR)),
+                Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
+                None => {
+                    self.tex = Some(ctx.load_texture("video", img.clone(), TextureOptions::LINEAR));
+                    // A still picture of the same view was there already, so there is nothing to fade in.
+                    self.since = (self.stand_in.is_none() && !still()).then(Instant::now);
+                }
             }
-            self.stand_in = None;
+            self.drawn = Instant::now();
+            if let Some((file, at)) = self.keep.as_mut().filter(|k| k.1.is_none_or(|t| t.elapsed().as_secs() >= 20)) {
+                *at = Some(Instant::now());
+                save_picture(img.clone(), file.clone(), true, |_| {});
+            }
+            (self.stand_in, self.last) = (None, Some(img));
         }
         self.player.state()
+    }
+
+    pub fn last(&self) -> Option<Arc<ColorImage>> {
+        self.last.clone()
+    }
+
+    pub fn played(&self) -> f32 {
+        self.player.played()
     }
 
     #[cfg(feature = "selftest")]
@@ -49,25 +87,33 @@ impl Tile {
     /// Draw inside `area` and return the part the picture really covers.
     pub fn draw(&self, ui: &Ui, area: Rect, uv: Rect, state: &State) -> Rect {
         let p = ui.painter().with_clip_rect(area);
-        p.rect_filled(area, 4, Color32::from_rgb(6, 7, 9));
+        p.rect_filled(area, 8, Color32::from_rgb(6, 7, 9));
         let mut inner = area;
         if let Some(t) = self.tex.as_ref().or(self.stand_in.as_ref()) {
             let s = t.size_vec2();
             inner = Rect::from_center_size(area.center(), s * (area.width() / s.x).min(area.height() / s.y));
-            p.image(t.id(), inner, uv, Color32::WHITE);
+            // Fades in, so that a wall of cameras does not flicker.
+            let seen = self.since.map_or(1.0, |t| (t.elapsed().as_secs_f32() / 0.24).min(1.0));
+            if seen < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            egui::Image::new((t.id(), inner.size())).uv(uv).corner_radius(8).tint(Color32::from_white_alpha((seen * 255.0) as u8)).paint_at(ui, inner);
         }
         let msg = match state {
             State::Connecting => "Connecting...",
             State::Waiting(m) => m,
-            State::Refused => "Login refused",
+            State::Refused("changed") => "This does not look like the same device any more. Look into it on the Cameras page.",
+            State::Refused(_) => "The password was not accepted. Sign in again on the Cameras page.",
+            State::Ended => "The end of this day's video",
+            State::Failed(m) => m,
             State::Playing => "",
         };
         if !msg.is_empty() {
             if self.tex.is_some() || self.stand_in.is_some() {
                 p.rect_filled(area, 4, Color32::from_black_alpha(140));
             }
-            let g = p.layout(msg.into(), FontId::proportional(14.0), SOFT, area.width() - 30.0);
-            p.galley(area.center() - g.size() / 2.0, g, SOFT);
+            let g = p.layout(msg.into(), FontId::proportional(14.0), ON_VIDEO, area.width() - 30.0);
+            p.galley(area.center() - g.size() / 2.0, g, ON_VIDEO);
         }
         inner
     }
@@ -81,12 +127,38 @@ pub struct Live {
     recs: BTreeMap<Source, (String, Recorder)>,
     zoom: f32,
     center: Pos2,
+    sound: Option<(Source, Sound)>,
+    /// The big picture from before the window was minimised.
+    before: Option<Source>,
 }
 
 impl Live {
     pub fn pause(&mut self) {
         self.tiles.clear();
-        self.big = None;
+        (self.big, self.sound) = (None, None);
+    }
+
+    pub fn sleep(&mut self) {
+        self.before = self.big.as_ref().map(|b| b.0);
+        self.pause();
+    }
+
+    pub fn woken(&mut self) -> Option<Source> {
+        self.before.take()
+    }
+
+    pub fn loud(&self) -> bool {
+        self.sound.is_some()
+    }
+
+    /// Something of this device is playing or being recorded.
+    pub fn uses(&self, id: u64) -> bool {
+        self.tiles.keys().chain(self.recs.keys()).chain(self.big.as_ref().map(|b| &b.0)).any(|k| k.0 == id)
+    }
+
+    pub fn forget(&mut self, id: u64) {
+        self.drop_device(id);
+        self.recs.retain(|k, _| k.0 != id);
     }
 
     pub fn watch(&mut self, d: &Dev) {
@@ -100,6 +172,10 @@ impl Live {
         let any = !self.recs.is_empty();
         self.recs.clear();
         any
+    }
+
+    pub fn records(&self) -> bool {
+        !self.recs.is_empty()
     }
 
     pub fn recording(&self) -> Vec<String> {
@@ -120,13 +196,14 @@ impl Live {
     }
 }
 
-fn file_name(name: &str, ext: &str) -> String {
+pub fn file_name(name: &str, ext: &str) -> String {
     let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
     let (y, mo, d, h, mi, s) = local_now();
+    let clean: String = clean.chars().take(60).collect();
     format!("{} {y}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}.{ext}", clean.trim().trim_end_matches('.'))
 }
 
-fn short(f: &std::path::Path) -> String {
+pub fn short(f: &std::path::Path) -> String {
     f.file_name().unwrap_or_default().to_string_lossy().into()
 }
 
@@ -144,7 +221,7 @@ impl App {
         // The recorder usually shows the same cameras again, so its channels start hidden.
         let cameras = self.devs.iter().any(|d| d.status == Status::Ready && !d.recorder());
         self.devs.iter().filter(|d| d.status == Status::Ready).flat_map(|d| {
-            (0..d.channels.len()).map(move |i| {
+            (0..d.channels.len()).filter(|i| !d.channels[*i].streams.is_empty()).map(move |i| {
                 let on = self.data.shown.get(&format!("{}/{i}", d.key())).copied().unwrap_or(!(d.recorder() && cameras));
                 ((d.id, i), d.channel_title(i), on)
             })
@@ -153,6 +230,11 @@ impl App {
 
     fn target(&self) -> Option<Source> {
         self.live.big.as_ref().map(|b| b.0).or(self.live.selected)
+    }
+
+    #[cfg(feature = "selftest")]
+    pub fn close_big(&mut self) {
+        self.live.big = None;
     }
 
     pub fn open_big(&mut self, s: Source) {
@@ -169,7 +251,15 @@ impl App {
         let Some((file, d)) = self.out_file(s, "jpg") else { return };
         let (Some(cam), Some(st)) = (d.cam, d.channels.get(s.1).and_then(|c| c.streams.first()).cloned()) else { return };
         self.note("Taking a photo...", false);
-        self.bg(move || photo(&cam, &st.profile, &file).map(|_| file), |a, r| match r {
+        // Some cameras give only a few videos at the same time, for example while one is being recorded. Then the picture on the screen is the photo.
+        let shown = self.live.big.as_ref().filter(|b| b.0 == s && b.1.drawn.elapsed().as_secs() < 3).and_then(|b| b.1.last());
+        self.bg(move || match photo(&cam, &st.profile, &file) {
+            Err(e) if !matches!(e, Fail::Login(_) | Fail::Changed(_)) && shown.is_some_and(|i| write_picture(&i, &file, false)) => {
+                crate::store::log(&format!("photo from the screen: {e}"));
+                Ok(file)
+            }
+            r => r.map(|_| file),
+        }, |a, r| match r {
             Ok(f) => a.note(format!("Photo saved: {}", short(&f)), false),
             Err(e) => {
                 crate::store::log(&format!("photo failed: {e}"));
@@ -185,10 +275,16 @@ impl App {
         let Some((file, d)) = self.out_file(s, "mkv") else { return };
         let (title, Some(cam), Some(st)) = (d.channel_title(s.1), d.cam.clone(), d.channels.get(s.1).and_then(|c| c.streams.first()).cloned()) else { return };
         let (tx, ctx) = self.sender();
+        let (mine, name) = (file.clone(), title.clone());
         let rec = Recorder::start(cam, st.profile, file, move |r| {
             let _ = tx.send(Box::new(move |a: &mut App| {
-                a.live.recs.remove(&s);
+                // Still in the list: nobody pressed Stop. A newer recording of the same camera stays.
+                let alone = a.live.recs.get(&s).is_some_and(|x| x.1.file == mine);
+                if alone {
+                    a.live.recs.remove(&s);
+                }
                 match r {
+                    Ok(f) if alone => a.note(format!("The recording of {name} stopped by itself. The part until now is saved: {}", short(&f)), true),
                     Ok(f) => a.note(format!("Recording saved: {}", short(&f)), false),
                     Err(e) => {
                         crate::store::log(&format!("recording failed: {e}"));
@@ -211,7 +307,30 @@ impl App {
         Some((dir.join(file_name(&d.channel_title(s.1), ext)), d))
     }
 
+    /// Sound belongs to the big picture only.
+    fn keep_sound(&mut self) {
+        let big = self.live.big.as_ref().map(|b| b.0);
+        if self.live.sound.as_ref().is_some_and(|s| Some(s.0) != big) {
+            self.live.sound = None;
+        }
+        if let Some((_, s)) = self.live.sound.take_if(|s| s.1.silent.load(std::sync::atomic::Ordering::Relaxed)) {
+            match s.why.get() {
+                Some(why) => self.note(format!("No sound. {why}"), true),
+                None => self.note("This camera has no sound.", false),
+            }
+        }
+    }
+
+    pub fn toggle_sound(&mut self) {
+        if self.live.sound.take().is_some() {
+            return;
+        }
+        let Some(s) = self.live.big.as_ref().map(|b| b.0) else { return };
+        self.live.sound = self.dev(s.0).and_then(|d| d.source(s.1, true, None)).map(|x| (s, Sound::start(x, self.ctx.clone())));
+    }
+
     pub fn live_page(&mut self, ui: &mut Ui) {
+        self.keep_sound();
         let all = self.sources();
         let shown: Vec<_> = all.iter().filter(|s| s.2).cloned().collect();
         if self.target().is_some_and(|t| !all.iter().any(|s| s.0 == t)) {
@@ -224,6 +343,17 @@ impl App {
             self.live_bar(ui, &all);
             ui.add_space(8.0);
         }
+        if self.no_video && !self.full {
+            banner(ui, crate::video::MISSING);
+        }
+        if self.full && self.full_since.elapsed().as_secs_f32() < 4.0 {
+            // On top of the video, which is drawn later in this frame.
+            egui::Area::new("leave".into()).anchor(egui::Align2::CENTER_TOP, [0.0, 24.0]).order(egui::Order::Foreground).interactable(false).show(&self.ctx, |ui| {
+                ui.set_opacity((4.0 - self.full_since.elapsed().as_secs_f32()).clamp(0.0, 0.4) / 0.4);
+                egui::Frame::new().fill(Color32::from_black_alpha(190)).corner_radius(8).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| ui.add(egui::Label::new(RichText::new("Press Esc to leave full screen").color(Color32::WHITE)).extend()));
+            });
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.dialog.is_none() {
             if self.live.big.take().is_none() && self.full {
                 self.set_full(false);
@@ -233,12 +363,16 @@ impl App {
             self.ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         if shown.is_empty() && self.live.big.is_none() {
-            ui.add_space(80.0);
-            ui.vertical_centered(|ui| {
-                let (t, m) = if all.is_empty() { ("Nothing to watch yet", "Sign in to a camera on the Devices page first.") } else { ("All cameras are hidden", "Choose what to show with the Cameras button above.") };
-                ui.label(RichText::new(t).size(18.0));
-                ui.label(muted(m));
-            });
+            let away = self.away();
+            let wait = self.searching || self.devs.iter().any(|d| d.status == Status::SigningIn);
+            let (t, m, b) = if !all.is_empty() { ("All cameras are hidden", "Choose what to show with the Cameras button above.", "") }
+                else if let Some(t) = &away { ("Your cameras are out of reach", t.as_str(), "") }
+                else if wait { ("Connecting to your cameras", "This takes a few seconds.", "") }
+                else if self.silent() { ("Your cameras are not answering", "Check their power and their cable. The app keeps trying by itself.", "Try again") }
+                else { ("Nothing to watch yet", "Sign in to a camera first.", "Go to Cameras") };
+            if empty(ui, t, m, b) {
+                if b == "Try again" { self.retry(true) } else { self.page = Page::Devices }
+            }
             return;
         }
         self.live.tiles.retain(|k, _| shown.iter().any(|s| s.0 == *k));
@@ -253,8 +387,8 @@ impl App {
         let mut refused = None;
         if let Some((s, mut t)) = self.live.big.take() {
             let st = t.refresh(&self.ctx);
-            if st == State::Refused {
-                refused = Some(s.0);
+            if let State::Refused(why) = st {
+                refused = Some((s.0, why));
             }
             let r = ui.allocate_rect(area, Sense::click_and_drag());
             let title = all.iter().find(|x| x.0 == s).map(|x| x.1.clone()).unwrap_or_default();
@@ -263,22 +397,22 @@ impl App {
             if !r.double_clicked() {
                 self.live.big = Some((s, t));
             }
-            // Keep the small pictures fresh, so going back is instant.
+            // Keep the small pictures fresh, so going back is instant. Nobody sees them now, so once a second is enough.
             let ctx = self.ctx.clone();
-            self.live.tiles.values_mut().for_each(|t| { t.refresh(&ctx); });
+            self.live.tiles.values_mut().filter(|t| t.drawn.elapsed().as_secs() >= 1).for_each(|t| { t.refresh(&ctx); });
         } else {
             let mut open = None;
             for ((s, title, _), cell) in shown.iter().zip(grid(area, shown.len())) {
                 let r = ui.allocate_rect(cell, Sense::click());
                 let Some(t) = self.live.tiles.get_mut(s) else { continue };
                 let st = t.refresh(&self.ctx);
-                if st == State::Refused {
-                    refused = Some(s.0);
+                if let State::Refused(why) = st {
+                    refused = Some((s.0, why));
                 }
                 t.draw(ui, cell, FULL, &st);
                 tag(ui, cell, title, 1.0, self.live.recs.contains_key(s));
                 if self.live.selected == Some(*s) && shown.len() > 1 {
-                    ui.painter().rect_stroke(cell, 4, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Inside);
+                    ui.painter().rect_stroke(cell, 8, egui::Stroke::new(2.0_f32, AMBER), egui::StrokeKind::Inside);
                 }
                 if r.clicked() {
                     self.live.selected = Some(*s);
@@ -291,8 +425,8 @@ impl App {
                 self.open_big(s);
             }
         }
-        if let Some(id) = refused {
-            self.refused(id);
+        if let Some((id, why)) = refused {
+            self.refused(id, why);
         }
     }
 
@@ -318,14 +452,19 @@ impl App {
 
     fn live_bar(&mut self, ui: &mut Ui, all: &[(Source, String, bool)]) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Live view").size(23.0).strong());
+            title(ui, "Live view");
             ui.add_space(8.0);
             if self.live.big.is_some() {
                 if ui.button("Show all").clicked() {
                     self.live.big = None;
                 }
-                ui.label(muted("Scroll to zoom, drag to move"));
-            } else if !all.is_empty() {
+                if ui.button(if self.live.sound.is_some() { "Turn sound off" } else { "Turn sound on" }).clicked() {
+                    self.toggle_sound();
+                }
+                if ui.available_width() > 720.0 {
+                    ui.label(muted("Scroll to zoom, drag to move"));
+                }
+            } else if !all.is_empty() && ui.available_width() > 760.0 {
                 ui.label(muted("Double-click a camera for full quality"));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -340,13 +479,10 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.button("Use another folder").clicked() {
-                        let start = self.data.folder();
-                        self.bg(move || rfd::FileDialog::new().set_directory(start).pick_folder(), |a, f| if f.is_some() {
-                            a.data.folder = f;
-                            a.save();
-                        });
+                        self.pick_folder();
                         ui.close_menu();
                     }
+                    ui.label(muted("A video does not play? See the FAQs in Settings."));
                 });
                 if all.len() > 1 {
                     ui.menu_button("Cameras", |ui| {
@@ -363,7 +499,7 @@ impl App {
                 }
                 if let Some(s) = self.target() {
                     let on = self.live.recs.contains_key(&s);
-                    let b = egui::Button::new(if on { "Stop recording" } else { "Record" });
+                    let b = if on { egui::Button::new(RichText::new("Stop recording").color(Color32::WHITE)) } else { egui::Button::new("Record") };
                     if ui.add(if on { b.fill(Color32::from_rgb(156, 44, 44)) } else { b }).on_hover_text("Saves the selected camera in full quality").clicked() {
                         self.toggle_record(s);
                     }
@@ -383,7 +519,7 @@ fn tag(ui: &Ui, area: Rect, title: &str, zoom: f32, rec: bool) {
     let t = if zoom > 1.01 { format!("{title}   {zoom:.1}x") } else { title.into() };
     let g = p.layout_no_wrap(t, FontId::proportional(13.0), Color32::WHITE);
     let r = Rect::from_min_size(area.left_bottom() - Vec2::new(0.0, 26.0), Vec2::new(g.size().x + 18.0, 26.0));
-    p.rect_filled(r, 0, Color32::from_black_alpha(170));
+    p.rect_filled(r, egui::CornerRadius { nw: 0, ne: 8, sw: 8, se: 0 }, Color32::from_black_alpha(170));
     p.galley(r.min + Vec2::new(9.0, 13.0 - g.size().y / 2.0), g, Color32::WHITE);
     if rec {
         let r = Rect::from_min_size(area.right_top() + Vec2::new(-58.0, 8.0), Vec2::new(50.0, 22.0));
@@ -403,7 +539,9 @@ pub fn grid(area: Rect, n: usize) -> Vec<Rect> {
     };
     let Some(cols) = (1..=n).max_by(|a, b| size(*a).0.total_cmp(&size(*b).0)) else { return vec![] };
     let (_, w, h) = size(cols);
-    (0..n).map(|i| Rect::from_min_size(area.min + Vec2::new((i % cols) as f32 * (w + gap), (i / cols) as f32 * (h + gap)), Vec2::new(w, h))).collect()
+    let last = n % cols; // a last row that is not full goes to the middle
+    let shift = |i: usize| if last > 0 && i >= n - last { (cols - last) as f32 * (w + gap) / 2.0 } else { 0.0 };
+    (0..n).map(|i| Rect::from_min_size(area.min + Vec2::new((i % cols) as f32 * (w + gap) + shift(i), (i / cols) as f32 * (h + gap)), Vec2::new(w, h))).collect()
 }
 
 #[cfg(test)]

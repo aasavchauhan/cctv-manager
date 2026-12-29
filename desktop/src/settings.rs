@@ -2,6 +2,7 @@
 use crate::app::{open_outside, App, Dev, Dialog, Page, Status};
 use crate::find;
 use crate::live::{Tile, FULL};
+use camcore::mic::{self, Mic};
 use crate::net::Fail;
 use crate::onvif::{mask_of, now, Camera, Clock, Codec, Network, Res};
 use crate::theme::*;
@@ -77,6 +78,8 @@ pub struct Setup {
     preview: Option<((u64, usize), Tile)>,
     pub pic: Load<Pic>,
     pub vid: Load<Vec<Enc>>,
+    /// What the camera said, and what is on the screen.
+    pub mic: Load<(Mic, Mic)>,
     pub txt: Load<Vec<(El, El)>>,
     pub net: Load<NetForm>,
     pub clk: Load<ClockForm>,
@@ -90,6 +93,10 @@ impl Setup {
     }
     pub fn pause(&mut self) {
         self.preview = None;
+    }
+    /// Loads everything again. For when work in the background broke.
+    pub fn broke(&mut self) {
+        self.forget();
     }
     fn forget(&mut self) {
         *self = Setup { dev: self.dev, ch: self.ch, tab: self.tab, turn: self.turn + 1, ..Default::default() };
@@ -126,6 +133,18 @@ impl NetForm {
     }
 }
 
+/// Cameras write their time zone the wrong way round: "IST-5:30" is UTC+5:30. None for rules that are more than that.
+fn zone_text(z: &str) -> Option<String> {
+    let at = z.find(['+', '-']).or(z.find(|c: char| c.is_ascii_digit()))?;
+    let (sign, n) = match z.as_bytes()[at] { b'-' => ('+', &z[at + 1..]), b'+' => ('-', &z[at + 1..]), _ => ('-', &z[at..]) };
+    let mut p = n.split(':').map(|x| x.parse::<u32>());
+    let (h, m) = (p.next()?.ok()?, p.next().unwrap_or(Ok(0)).ok()?);
+    if h > 14 || m > 59 || p.any(|x| x != Ok(0)) {
+        return None;
+    }
+    Some(if (h, m) == (0, 0) { "UTC".into() } else { format!("UTC{sign}{h}:{m:02}") })
+}
+
 /// "3 min 20 s ahead" and similar.
 pub fn gap_text(g: i64) -> String {
     let s = g.unsigned_abs();
@@ -153,7 +172,20 @@ impl App {
         });
     }
 
+    /// The window that asked "Change?" stays open while the page goes on. Meanwhile the camera may be gone, and the page may show another one.
+    fn still_there(&mut self, id: u64) -> bool {
+        let ok = self.setup.dev == Some(id) && self.dev(id).is_some_and(|d| d.cam.is_some());
+        if !ok {
+            self.note("This camera does not answer right now. Nothing was changed.", true);
+        }
+        ok
+    }
+
     fn save_job(&mut self, text: &'static str, work: impl FnOnce(&Camera, &str, &str) -> Res<()> + Send + 'static, after: impl FnOnce(&mut App) + Send + 'static) {
+        let Some(id) = self.setup.dev.filter(|_| !self.setup.saving) else { return };
+        if !self.still_there(id) {
+            return;
+        }
         self.setup.saving = true;
         self.cam_job(work, move |a, r| {
             a.setup.saving = false;
@@ -166,15 +198,20 @@ impl App {
     }
 
     pub fn settings_page(&mut self, ui: &mut Ui) {
-        let ready: Vec<Dev> = self.devs.iter().filter(|d| d.status == Status::Ready).cloned().collect();
-        ui.label(RichText::new("Camera settings").size(23.0).strong());
+        let ready: Vec<Dev> = self.devs.iter().filter(|d| d.status == Status::Ready && !d.s.guest).cloned().collect();
+        ui.horizontal(|ui| {
+            if ui.button("Back").clicked() {
+                self.page = Page::Devices;
+            }
+            title(ui, "Camera settings");
+        });
         ui.add_space(8.0);
         if ready.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No camera is signed in").size(18.0));
-                ui.label(muted("Sign in to a camera on the Devices page first."));
-                if ui.add(primary("Go to Devices")).clicked() {
+                ui.label(muted("Sign in to a camera first."));
+                if ui.add(primary("Go to Cameras")).clicked() {
                     self.page = Page::Devices;
                 }
             });
@@ -191,9 +228,9 @@ impl App {
                 }
             });
             if d.channels.len() > 1 {
-                ComboBox::from_id_salt("channel").width(130.0).selected_text(format!("Channel {}", self.setup.ch + 1)).show_ui(ui, |ui| {
+                ComboBox::from_id_salt("channel").width(130.0).selected_text(d.channel_title(self.setup.ch)).show_ui(ui, |ui| {
                     for i in 0..d.channels.len() {
-                        if ui.selectable_label(i == self.setup.ch, format!("Channel {}", i + 1)).clicked() {
+                        if ui.selectable_label(i == self.setup.ch, d.channel_title(i)).clicked() {
                             self.setup.choose(d.id, i);
                         }
                     }
@@ -209,7 +246,7 @@ impl App {
             banner(ui, "Settings are locked because you are away from this camera's network. A mistake from far away could make the camera unreachable. You can still watch it in Live view.");
             return;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (t, name) in [(Tab::Picture, "Picture"), (Tab::Video, "Video quality"), (Tab::Text, "Text on video"), (Tab::Network, "Network"), (Tab::Clock, "Date and time"), (Tab::Device, "Device")] {
                 if ui.selectable_label(self.setup.tab == t, name).clicked() {
                     self.setup.tab = t;
@@ -245,16 +282,18 @@ impl App {
         if self.setup.preview.as_ref().is_none_or(|p| p.0 != key) {
             self.setup.preview = Tile::start(d, key.1, false, &self.ctx).map(|t| (key, t));
         }
-        let mut refused = false;
+        let mut refused = None;
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(egui::vec2(w, (w * 9.0 / 16.0).min(ui.available_height())), Sense::hover());
         if let Some((_, t)) = &mut self.setup.preview {
             let st = t.refresh(&self.ctx);
-            refused = st == crate::video::State::Refused;
+            if let crate::video::State::Refused(why) = st {
+                refused = Some(why);
+            }
             t.draw(ui, r, FULL, &st);
         }
-        if refused {
-            self.refused(d.id);
+        if let Some(why) = refused {
+            self.refused(d.id, why);
         }
     }
 
@@ -263,7 +302,7 @@ impl App {
         match l {
             Load::Ready(_) => (true, false),
             Load::Failed(e) => {
-                ui.colored_label(BAD, e);
+                ui.colored_label(bad(), e);
                 (false, ui.button("Try again").clicked())
             }
             _ => {
@@ -406,6 +445,11 @@ impl App {
         if again {
             self.setup.vid = Load::Idle;
         }
+        if let (Load::Idle, Load::Ready(_)) = (&self.setup.mic, &self.setup.vid) {
+            self.setup.mic = Load::Busy;
+            let n = d.number(self.setup.ch);
+            self.cam_job(move |c, _, _| mic::mic(c, n), |a, r| a.setup.mic = match r { Ok(m) => Load::Ready((m.clone(), m)), Err(e) => Load::Failed(e.to_string()) });
+        }
         let saving = self.setup.saving;
         let Load::Ready(list) = &mut self.setup.vid else { return };
         let mut send = None;
@@ -443,6 +487,28 @@ impl App {
                 }
             });
         }
+        // Many cameras have no microphone. Then there is simply nothing here.
+        let Load::Ready((was, now)) = &mut self.setup.mic else { return };
+        let mut send = None;
+        card(ui, |ui| {
+            ui.label(RichText::new("Sound").strong());
+            ui.add_space(4.0);
+            ui.checkbox(&mut now.on, "Microphone on, in live video and recordings");
+            if let Some(v) = &mut now.volume {
+                ui.add_enabled_ui(now.on, |ui| ui.horizontal(|ui| {
+                    ui.label("Volume");
+                    ui.add(Slider::new(v, 0..=100));
+                }));
+            }
+            ui.add_space(6.0);
+            if ui.add_enabled(now != was && !saving, primary("Save ")).clicked() {
+                send = Some(((now.on != was.on).then_some(now.on), now.volume.filter(|_| now.volume != was.volume)));
+            }
+        });
+        if let Some((on, volume)) = send {
+            let n = d.number(self.setup.ch);
+            self.save_job("Sound settings saved.", move |c, _, _| mic::set_mic(c, n, on, volume), |a| a.setup.mic = Load::Idle);
+        }
     }
 
     // ---- text on the picture --------------------------------------------
@@ -468,7 +534,7 @@ impl App {
                 n += 1;
                 ui.label(format!("Text {n}"));
                 let mut t = e.str("TextString/PlainText").to_string();
-                if ui.add(TextEdit::singleline(&mut t).char_limit(60).desired_width(320.0).margin(egui::vec2(8.0, 7.0))).changed() {
+                if ui.add(field(TextEdit::singleline(&mut t).char_limit(60).desired_width(320.0))).changed() {
                     put(e.at_mut("TextString").unwrap(), "PlainText", t);
                 }
             } else {
@@ -506,7 +572,7 @@ impl App {
                 let [d1, d2] = &mut f.dns;
                 for (name, v) in [("IP address", &mut f.ip), ("Subnet mask", &mut f.mask), ("Router (gateway)", &mut f.gateway), ("DNS 1", d1), ("DNS 2", d2)] {
                     ui.label(name);
-                    ui.add(TextEdit::singleline(v).desired_width(200.0).margin(egui::vec2(8.0, 7.0)));
+                    ui.add(field(TextEdit::singleline(v).desired_width(200.0)));
                     ui.end_row();
                 }
             });
@@ -516,7 +582,7 @@ impl App {
         let same = (f.dhcp, &f.ip, &f.mask, &f.gateway, &f.dns) == (start.dhcp, &start.ip, &start.mask, &start.gateway, &start.dns);
         let check = if same { Ok(f.first.clone()) } else { f.check() };
         if let Err(e) = &check {
-            ui.colored_label(BAD, e);
+            ui.colored_label(bad(), e);
         }
         if ui.add_enabled(check.is_ok() && !same && !saving, primary("Save")).clicked() {
             let (n, id, old) = (check.unwrap(), d.id, f.first.clone());
@@ -535,6 +601,9 @@ impl App {
     }
 
     fn save_network(&mut self, id: u64, n: Network, old: Network) {
+        if !self.still_there(id) {
+            return;
+        }
         self.setup.saving = true;
         let to = n.clone();
         self.cam_job(move |c, _, _| {
@@ -588,20 +657,23 @@ impl App {
         let Load::Ready(f) = &mut self.setup.clk else { return };
         let mut send = None;
         if let Some(g) = f.gap {
-            ui.label(RichText::new(gap_text(g)).size(16.0).color(if g.abs() < 30 { GOOD } else { WARN }));
+            ui.label(RichText::new(gap_text(g)).size(16.0).color(if g.abs() < 30 { good() } else { warn() }));
         }
-        if !f.first.zone.is_empty() {
-            ui.label(muted(format!("Time zone on the camera: {}", f.first.zone)));
+        if let Some(z) = zone_text(&f.first.zone) {
+            ui.label(muted(format!("Time zone on the camera: {z}")));
         }
         ui.add_space(8.0);
         if ui.add_enabled(!saving, primary("Set to this PC's time")).clicked() {
             send = Some(Clock { auto: false, ..f.first.clone() });
         }
+        if f.first.auto {
+            ui.label(muted("This also turns the automatic time off."));
+        }
         ui.add_space(12.0);
         ui.checkbox(&mut f.auto, "Keep the time correct automatically from the internet");
         ui.add_enabled_ui(f.auto, |ui| ui.horizontal(|ui| {
             ui.label("Time server");
-            ui.add(TextEdit::singleline(&mut f.server).desired_width(200.0).margin(egui::vec2(8.0, 7.0)));
+            ui.add(field(TextEdit::singleline(&mut f.server).desired_width(200.0)));
         }));
         let name = f.server.trim();
         let good = !name.is_empty() && name.len() < 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c));
@@ -636,6 +708,9 @@ impl App {
             }
             if ui.button("Restart").clicked() {
                 self.ask("Restart this device?", format!("{} will be off for about a minute. Nothing is recorded during that time.", d.title()), "Restart", move |a| {
+                    if !a.still_there(id) {
+                        return;
+                    }
                     a.save_job("Restarting. It comes back in about a minute.", |c, _, _| c.restart(), move |a| {
                         a.live.drop_device(id);
                         a.setup.preview = None;
@@ -731,6 +806,8 @@ mod tests {
 
     #[test]
     fn clock_wording() {
+        assert_eq!(["IST-5:30", "CST-8:00:00", "GMT0", "EST+5", "UTC+03:00"].map(|z| zone_text(z).unwrap()), ["UTC+5:30", "UTC+8:00", "UTC", "UTC-5:00", "UTC-3:00"]);
+        assert!(["CET-1CEST,M3.5.0,M10.5.0/3", "", "India"].iter().all(|z| zone_text(z).is_none()));
         assert_eq!(gap_text(1), "The clock is correct.");
         assert_eq!(gap_text(-754), "The clock is 12 min 34 s behind this PC.");
         assert_eq!(gap_text(7260), "The clock is 2 h 1 min ahead of this PC.");

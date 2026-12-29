@@ -32,7 +32,7 @@ object Core {
     suspend fun ask(op: String, vararg args: Pair<String, Any?>): Any = withContext(Dispatchers.IO) { now(op, *args) }
 }
 
-/** [kind] is login, offline, unsupported or other. */
+/** [kind] is login, changed, offline, unsupported or other. */
 class CoreError(val kind: String, message: String) : Exception(message)
 
 private const val ODD = "Something went wrong. Please try again."

@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "camcore"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "if-addrs",
@@ -235,6 +235,7 @@ dependencies = [
  "ring",
  "roxmltree",
  "rustls",
+ "serde_json",
  "sha1",
  "sha2",
  "socket2",
@@ -243,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "camcore-android"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "camcore",
@@ -266,12 +267,13 @@ dependencies = [
 
 [[package]]
 name = "cctv-manager"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "camcore",
  "eframe",
  "image",
+ "qrcode",
  "rfd",
  "serde",
  "serde_json",
@@ -1856,9 +1858,12 @@ dependencies = [
 
 [[package]]
 name = "roxmltree"
-version = "0.20.0"
+version = "0.21.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "rustc_version"

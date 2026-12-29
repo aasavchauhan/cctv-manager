@@ -1,6 +1,6 @@
 [package]
 name = "cctv-manager"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Find, watch and set up IP cameras"
@@ -8,6 +8,7 @@ description = "Find, watch and set up IP cameras"
 [dependencies]
 base64 = "0.22"
 camcore = { path = "../core" }
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -24,7 +25,7 @@ features = ["jpeg", "png", "ico"]
 
 [dependencies.windows-sys]
 version = "0.59"
-features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"]
+features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Media", "Win32_Media_Audio", "Win32_System_JobObjects", "Win32_System_Power", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"]
 
 [features]
 # Test builds only: walks through the window by itself and saves screenshots.

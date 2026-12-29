@@ -28,6 +28,10 @@ pub fn declarations() -> String {
     PREFIXES.iter().map(|(p, u)| format!(" xmlns:{p}=\"{u}\"")).collect()
 }
 
+/// Real answers are about 10 levels deep and have some thousand parts. Anything far beyond that is an attack on the memory.
+const DEEPEST: u32 = 64;
+const MOST: u32 = 200_000;
+
 impl El {
     pub fn new(ns: &str, name: &str) -> El {
         El { ns: ns.into(), name: name.into(), ..Default::default() }
@@ -39,18 +43,23 @@ impl El {
 
     /// Parse a document. Document type declarations are refused by the parser's defaults.
     pub fn parse(s: &str) -> Option<El> {
-        let doc = roxmltree::Document::parse(s).ok()?;
-        Some(Self::from_node(doc.root_element()))
+        let limits = roxmltree::ParsingOptions { nodes_limit: MOST, ..Default::default() };
+        let doc = roxmltree::Document::parse_with_options(s, limits).ok()?;
+        Self::from_node(doc.root_element(), 1)
     }
 
-    fn from_node(n: roxmltree::Node) -> El {
-        El {
+    /// None when it is nested too deeply. Counting here, on the finished tree, leaves nothing to trick.
+    fn from_node(n: roxmltree::Node, level: u32) -> Option<El> {
+        if level > DEEPEST {
+            return None;
+        }
+        Some(El {
             ns: n.tag_name().namespace().unwrap_or("").into(),
             name: n.tag_name().name().into(),
             attrs: n.attributes().filter(|a| a.namespace().is_none()).map(|a| (a.name().into(), a.value().into())).collect(),
-            kids: n.children().filter(|c| c.is_element()).map(Self::from_node).collect(),
+            kids: n.children().filter(|c| c.is_element()).map(|c| Self::from_node(c, level + 1)).collect::<Option<_>>()?,
             text: n.children().filter(|c| c.is_text()).filter_map(|c| c.text()).collect::<String>().trim().into(),
-        }
+        })
     }
 
     /// Follow a path of element names, e.g. "Resolution/Width".
@@ -112,5 +121,33 @@ impl El {
         let attrs: String = self.attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect();
         let kids: String = self.kids.iter().map(El::write).collect();
         format!("<{tag}{decl}{attrs}>{}{kids}</{tag}>", escape(&self.text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_endless_nesting() {
+        let n = 20_000;
+        assert!(El::parse(&format!("{}{}", "<a>".repeat(n), "</a>".repeat(n))).is_none());
+        assert!(El::parse(&"<a>".repeat(n)).is_none());
+        let wide = format!("<a>{}</a>", "<b/><c x='1'>t</c>".repeat(500));
+        assert_eq!(El::parse(&wide).unwrap().kids.len(), 1000);
+    }
+
+    /// One answer like these, from anybody on the Wi-Fi, used to close the app.
+    #[test]
+    fn tricks_that_hide_nesting_are_refused() {
+        let n = 20_000;
+        // A small stack, so that reading level by level shows up here and not on a phone.
+        let small = std::thread::Builder::new().stack_size(256 * 1024);
+        small.spawn(move || {
+            assert!(El::parse(&format!("{}{}", "<a>/>".repeat(n), "</a>".repeat(n))).is_none());
+            assert!(El::parse(&format!("{}{}", "<a><!--/>-->".repeat(n), "</a>".repeat(n))).is_none());
+            assert!(El::parse(&format!("{}{}", "<a b='/>'>".repeat(n), "</a>".repeat(n))).is_none());
+            assert!(El::parse(&"<a>/>".repeat(n)).is_none());
+        }).unwrap().join().unwrap();
     }
 }

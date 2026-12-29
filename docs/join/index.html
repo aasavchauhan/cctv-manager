@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>You're invited - CCTV Manager</title>
 <link rel="icon" href="../icon.png">
 <style>
@@ -15,7 +16,9 @@ body { margin: 0; min-height: 100vh; min-height: 100dvh; background: var(--back)
 main { width: 100%; max-width: 440px; padding: 28px 24px }
 h1 { font-size: 34px; line-height: 1.12; letter-spacing: -.02em; margin: 20px 0 10px } p, li { color: var(--soft) } p { margin: 0 0 18px } ol { padding-left: 22px; margin: 0 0 22px } li { margin: 6px 0 } b { color: var(--ink) }
 a { display: block; text-align: center; font-weight: 600; text-decoration: none; padding: 15px; border-radius: 14px; margin: 10px 0; background: var(--amber); color: #221700 }
-a.quiet { background: var(--card); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line) } a:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px }
+button { display: block; width: 100%; font: inherit; font-weight: 600; padding: 15px; border: 0; border-radius: 14px; margin: 10px 0; cursor: pointer }
+.quiet { background: var(--card); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line) } a:focus-visible, button:focus-visible { outline: 3px solid var(--amber); outline-offset: 3px }
+.note { background: var(--card); color: var(--ink); border-left: 4px solid var(--amber); padding: 12px 14px; border-radius: 8px }
 [hidden] { display: none }
 </style>
 </head>
@@ -25,26 +28,49 @@ a.quiet { background: var(--card); color: var(--ink); box-shadow: inset 0 0 0 1p
   <div id="good" hidden>
     <h1>You're invited to watch</h1>
     <p>Someone shared their cameras with you.</p>
-    <ol>
-      <li><b>Install the app</b> if you do not have it yet.</li>
-      <li>Come back to this page and tap <b>Open my invite</b>.</li>
-      <li>Type the <b>6-digit code</b> you were told.</li>
-    </ol>
-    <a id="open" href="#">Open my invite</a>
-    <a class="quiet" href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager.apk">Install the app</a>
-    <p id="other" hidden>Invites work on Android phones. Please open this link there.</p>
+    <div id="phone" hidden>
+      <p id="again" class="note" hidden>The app did not open. If it is not on this phone yet, install it first. Then come back and tap "Open my invite".</p>
+      <ol>
+        <li><b>Install the app</b> if you do not have the newest one yet.</li>
+        <li>Come back to this page and tap <b>Open my invite</b>.</li>
+        <li>Type the <b>code</b> you were told.</li>
+      </ol>
+      <a class="quiet" href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager.apk">Install the app</a>
+      <a id="open" href="#">Open my invite</a>
+      <p>Does the button do nothing? Copy the link and open it in Chrome.</p>
+    </div>
+    <div id="pc" hidden>
+      <ol>
+        <li><b>Get the app</b>, unpack the whole .zip file and start "CCTV Manager".</li>
+        <li>Copy the link, tap <b>I have an invite</b> in the app and paste it.</li>
+        <li>Type the <b>code</b> you were told.</li>
+      </ol>
+      <a href="https://github.com/jason-bourne-gg/cctv-manager/releases/latest/download/CCTV-Manager-Windows.zip">Get the app for Windows</a>
+    </div>
+    <div id="apple" hidden><p>There is no app for iPhone, iPad or Mac yet. Open this link on an Android phone or a Windows PC.</p></div>
+    <button id="copy" class="quiet" type="button">Copy this link</button>
+    <p id="copied" role="status"></p>
   </div>
   <div id="bad" hidden><h1>This link is not complete</h1><p>Copy the whole link from the message, or ask for the invite again.</p></div>
-  <noscript><h1>You're invited to watch</h1><p>Copy this link. In the app, tap "I have an invite" and paste it.</p></noscript>
+  <noscript><h1>You're invited to watch</h1><p>Copy the whole address of this page. In the app, tap "I have an invite" and paste it.</p></noscript>
 </main>
 <script>
 // Everything after # stays on this device. This page loads nothing else and sends nothing.
-var d = (location.hash.match(/^#([A-Za-z0-9_-]{20,})$/) || [])[1], android = /Android/i.test(navigator.userAgent);
-document.getElementById(d ? 'good' : 'bad').hidden = false;
+addEventListener('hashchange', function () { location.reload() }); // another link in the same tab
+function show(id) { document.getElementById(id).hidden = false }
+var d = (location.hash.match(/^#([A-Za-z0-9_.-]{20,})$/) || [])[1], me = navigator.userAgent;
+show(d ? 'good' : 'bad');
 if (d) {
-  document.getElementById('open').href = 'intent://join?d=' + d + '#Intent;scheme=cctvmanager;package=app.cctvmanager;end';
-  document.getElementById('open').hidden = !android;
-  document.getElementById('other').hidden = android;
+  var link = location.origin + location.pathname + '#' + d;
+  // Without the app, Chrome comes back to this page instead of the Play Store, where the app is not.
+  document.getElementById('open').href = 'intent://join?d=' + d + '#Intent;scheme=cctvmanager;package=app.cctvmanager;S.browser_fallback_url=' + encodeURIComponent(location.origin + location.pathname + '?again#' + d) + ';end';
+  show(/Android/i.test(me) ? 'phone' : /iPhone|iPad|iPod|Macintosh/i.test(me) ? 'apple' : 'pc');
+  if (/again/.test(location.search)) show('again');
+  document.getElementById('copy').onclick = function () {
+    var say = function (t) { document.getElementById('copied').textContent = t };
+    var no = function () { say('Please copy the address at the top of this window.') };
+    if (navigator.clipboard) navigator.clipboard.writeText(link).then(function () { say('Copied') }, no); else no();
+  };
 }
 </script>
 </body>

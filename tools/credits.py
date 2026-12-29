@@ -21,7 +21,9 @@ for n in sorted(phone | windows):
     files = [os.path.join(d, f) for d, _, fs in os.walk(here) for f in fs
              if re.search(r'licen[cs]e|copying|notice|copyright|^ofl|^ufl|^hack.*txt', f, re.I) and f.rsplit('.', 1)[-1].lower() not in ('rs', 'toml', 'json')]
     for f in files:
-        t = open(f, encoding='utf8', errors='replace').read().replace('\r', '').strip()
+        raw = open(f, 'rb').read()
+        if b'\0' in raw: continue  # a program library whose name only sounds like a license
+        t = raw.decode('utf8', errors='replace').replace('\r', '').strip()
         # The long Apache text is the same everywhere, so it is kept once.
         if 'Apache License' in t[:300] and 'END OF TERMS' in t: standard.setdefault('Apache License 2.0', t.split('END OF TERMS AND CONDITIONS')[0].strip() + '\n\nEND OF TERMS AND CONDITIONS'); continue
         if t.startswith('Boost Software License'): standard.setdefault('Boost Software License 1.0', t)
@@ -29,7 +31,7 @@ for n in sorted(phone | windows):
 
 line = lambda n: f"{n[0]} {n[1]}, {packages[n]['license']}" + (f"\n{packages[n]['repository']}" if packages[n]['repository'] else '')
 part = lambda title, body: f'# {title}\n\n{body}\n\n'
-out = part('CCTV Manager', 'Copyright (c) 2026 CCTV Manager contributors, under the MIT license. The name, the icon and the drawings were made for this project.\n\nIt stands on the work of many people. Thank you!\n\nWhere a library offers a choice of licenses, this project uses it under the MIT license if offered, and otherwise under the Apache License 2.0 or the one named.')
+out = part('CCTV Manager', 'Copyright (c) 2026 CCTV Manager contributors, under the MIT license. The name, the icon and the drawings were made for this project.\n\nIt stands on the work of many people. Thank you!\n\nWhere a library offers a choice of licenses, this project uses it under the MIT license when that text is printed below, and otherwise under the Apache License 2.0 or the one named.')
 out += part('In the phone app', '''AndroidX and Jetpack Compose, with the Material Icons, Apache License 2.0
 Copyright The Android Open Source Project
 https://developer.android.com/jetpack
@@ -56,6 +58,7 @@ for t, who in sorted(texts.values(), key=lambda x: sorted(x[1])[0].lower()):
     out += part('License of ' + ', '.join(sorted(who)), re.sub(r'(?m)^# ', '', t))
 for k, t in standard.items():
     out += part(k, t)
+assert not re.search(r'[\x00-\x08\x0b-\x1f\ufffd]', out), 'something that is not text slipped in'
 open(os.path.join(ROOT, 'CREDITS.txt'), 'w', encoding='utf8', newline='\n').write(out.strip() + '\n')
 print(len(phone), 'libraries in the phone app,', len(windows), 'in the Windows app,', len(texts), 'license texts,', len(out) // 1024, 'KB')
 odd = [n[0] for n in phone | windows if not re.search(r'MIT|Apache|ISC|BSD|Zlib|BSL|Unicode', packages[n]['license'] or '')]

@@ -11,6 +11,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,15 +27,16 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Dns
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -103,13 +105,21 @@ fun ProfileScreen(onOpen: (Device) -> Unit, onAdd: () -> Unit, onPage: (Page) ->
             Group("Cameras") {
                 Model.devices.forEach { d ->
                     val (state, color) = when {
-                        Model.refused[d.id] == true -> "Password not accepted" to Bad
-                        Model.up[d.id] == true -> "Online" to Good
-                        Model.up[d.id] == false -> "Not reachable" to Soft
+                        Model.refused[d.id] == "login" && d.guest -> "The invite does not work any more" to Bad
+                        Model.refused[d.id] == "changed" -> "Looks like another device" to Bad
+                        Model.refused[d.id] != null -> "Password not accepted" to Bad
+                        Model.up[d.id] == true -> "Ready" to Good
+                        Model.up[d.id] == false -> "Not answering" to Soft
                         else -> "Checking" to Soft
                     }
-                    RowLine(d.name, "${d.model} · ${d.ip}", if (d.recorder) Icons.Rounded.Dns else Icons.Rounded.Videocam, if (Model.up[d.id] == true) Accent else Soft, { onOpen(d) }) {
-                        Text(state, color = color, style = MaterialTheme.typography.labelMedium)
+                    // The state gets a line of its own, so that long names and big letters fit.
+                    Row(Modifier.fillMaxWidth().clickable { onOpen(d) }.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(if (d.recorder) Icons.Rounded.Dns else Icons.Rounded.Videocam, null, Modifier.size(24.dp), if (Model.up[d.id] == true) Accent else Soft)
+                        Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+                            Text(d.name, style = MaterialTheme.typography.bodyLarge)
+                            Text(listOf(d.model, d.ip).filter { it.isNotEmpty() }.joinToString(" · "), color = Soft, style = MaterialTheme.typography.bodyMedium)
+                            Text(state, color = color, style = MaterialTheme.typography.labelMedium)
+                        }
                         Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = Soft)
                     }
                 }
@@ -118,15 +128,16 @@ fun ProfileScreen(onOpen: (Device) -> Unit, onAdd: () -> Unit, onPage: (Page) ->
             Group("Appearance") { Choices(listOf("Automatic", "Light", "Dark"), Model.look, Modifier.padding(12.dp)) { Model.look = it; Model.save(); tellSystem(context) } }
             LockRow()
             Group("Help") {
-                RowLine("Questions and answers", "Passwords, family, watching from outside", Icons.AutoMirrored.Rounded.HelpOutline, onClick = { onPage(Page.Help) })
+                RowLine("FAQs", "Passwords, family, watching from outside", Icons.AutoMirrored.Rounded.HelpOutline, onClick = { onPage(Page.Help) })
                 RowLine("Which cameras work?", "CP PLUS, Dahua, Hikvision, Trueview, Tapo and more", Icons.Rounded.Videocam, onClick = { brands = true })
             }
             Group("About") {
                 RowLine("Source code", "Free for everyone. Ideas and fixes are welcome.", Icons.Rounded.Code, onClick = { context.open(Intent(Intent.ACTION_VIEW, Uri.parse(SOURCE))) })
                 RowLine("Credits", "The open-source work inside this app", Icons.Rounded.Favorite, onClick = { onPage(Page.Credits) })
-                if (Model.log.exists()) RowLine("Share problem report", "Holds no passwords", Icons.Rounded.Flag, onClick = {
+                if (Model.log.exists()) RowLine("Share problem report", "Holds no passwords, but it can show the names and addresses of your cameras. Read it before you post it.", Icons.Rounded.Flag, onClick = {
                     context.open(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, Model.log.readText().takeLast(20_000)), "Share problem report"))
                 })
+                RowLine("Look for a new version", "Opens the download page. The app does not check by itself.", Icons.Rounded.Refresh, onClick = { context.open(Intent(Intent.ACTION_VIEW, Uri.parse("$SOURCE/releases/latest"))) })
                 RowLine("Version ${remember { context.packageManager.getPackageInfo(context.packageName, 0).versionName }}", icon = Icons.Rounded.Info)
             }
             Text(buildAnnotatedString { append("Made with "); withStyle(SpanStyle(color = Color(0xFFE5484D))) { append("\u2665\uFE0E") }; append(" in India") }, Modifier.fillMaxWidth(), color = Soft, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
@@ -143,7 +154,7 @@ private fun ProfileSheet(onDone: () -> Unit) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().navigationBarsPadding().padding(horizontal = 22.dp).padding(bottom = 18.dp), Arrangement.spacedBy(16.dp)) {
             Text("Your profile", style = MaterialTheme.typography.titleLarge)
             OutlinedTextField(Model.myName, { Model.myName = it.take(30) }, Modifier.fillMaxWidth(), label = { Text("Your name") }, singleLine = true)
-            Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
+            FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
                 SHADES.forEachIndexed { i, c ->
                     Box(Modifier.size(48.dp).clip(CircleShape).clickable { Model.myShade = i }.semantics { role = Role.RadioButton; selected = i == Model.myShade; contentDescription = "Colour ${i + 1}" }
                         .then(if (i == Model.myShade) Modifier.border(2.dp, Ink, CircleShape) else Modifier).padding(6.dp).clip(CircleShape).background(c))

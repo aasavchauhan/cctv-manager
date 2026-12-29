@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Typography
@@ -64,9 +66,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -123,6 +129,13 @@ fun Look(dark: Boolean = isDark(), content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalColors provides c) { MaterialTheme(scheme, SHAPES, TYPE, content) }
 }
 
+/** How long things move, in milliseconds. Leaving is quicker than arriving. */
+object Motion {
+    const val FAST = 120
+    const val NORMAL = 240
+    const val SLOW = 360
+}
+
 private val SHAPES = Shapes(small = RoundedCornerShape(10.dp), medium = RoundedCornerShape(14.dp), large = RoundedCornerShape(18.dp))
 
 private val TYPE = Typography(
@@ -137,19 +150,28 @@ private val TYPE = Typography(
 
 @Composable
 fun Title(text: String, modifier: Modifier = Modifier, end: @Composable RowScope.() -> Unit = {}) = Row(modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 20.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-    Text(text, Modifier.weight(1f), style = MaterialTheme.typography.headlineMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    Text(text, Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.headlineMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
     end()
 }
 
 @Composable
-fun Group(title: String? = null, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) = Column(modifier.fillMaxWidth()) {
+fun Group(title: String? = null, modifier: Modifier = Modifier, grows: Boolean = true, content: @Composable ColumnScope.() -> Unit) = Column(modifier.fillMaxWidth()) {
     if (title != null) Text(title, Modifier.padding(start = 4.dp, bottom = 8.dp), color = Soft, style = MaterialTheme.typography.labelMedium)
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).animateContentSize(), content = content)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card).then(if (grows) Modifier.animateContentSize() else Modifier), content = content)
 }
 
 @Composable
-fun RowLine(title: String, sub: String? = null, icon: ImageVector? = null, tint: Color = Soft, onClick: (() -> Unit)? = null, end: @Composable RowScope.() -> Unit = {}) = Row(
-    Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+fun RowLine(title: String, sub: String? = null, icon: ImageVector? = null, tint: Color = Soft, onClick: (() -> Unit)? = null, end: @Composable RowScope.() -> Unit = {}) =
+    LineOf(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier, title, sub, icon, tint, end)
+
+/** A row with a switch. The whole row is one control, also for a screen reader. */
+@Composable
+fun SwitchLine(title: String, sub: String? = null, icon: ImageVector? = null, on: Boolean, onChange: (Boolean) -> Unit) =
+    LineOf(Modifier.toggleable(on, role = Role.Switch, onValueChange = onChange), title, sub, icon, Soft) { Switch(on, null) }
+
+@Composable
+private fun LineOf(touch: Modifier, title: String, sub: String?, icon: ImageVector?, tint: Color, end: @Composable RowScope.() -> Unit) = Row(
+    Modifier.fillMaxWidth().then(touch).heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
 ) {
     if (icon != null) { Icon(icon, null, Modifier.size(24.dp), tint); Spacer(Modifier.width(16.dp)) }
@@ -181,12 +203,15 @@ fun Modifier.shimmer(): Modifier {
 @Composable
 fun Choices(options: List<String>, chosen: Int, modifier: Modifier = Modifier, enabled: Boolean = true, onChoose: (Int) -> Unit) {
     val at by animateFloatAsState(chosen.coerceAtLeast(0).toFloat(), spring(.82f, 500f), label = "choice")
+    val edge = Accent // in the light look amber alone is hard to tell from the background
     Row(modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Raised).padding(3.dp).drawBehind {
         if (chosen < 0) return@drawBehind
         val gap = 3.dp.toPx()
         val w = (size.width - gap * (options.size - 1)) / options.size
         val x = at * (w + gap)
-        drawRoundRect(Amber, Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - w - x else x, 0f), Size(w, size.height), CornerRadius(10.dp.toPx()))
+        val start = Offset(if (layoutDirection == LayoutDirection.Rtl) size.width - w - x else x, 0f)
+        drawRoundRect(Amber, start, Size(w, size.height), CornerRadius(10.dp.toPx()))
+        drawRoundRect(edge, start, Size(w, size.height), CornerRadius(10.dp.toPx()), Stroke(1.5.dp.toPx()))
     }, Arrangement.spacedBy(3.dp)) {
         options.forEachIndexed { i, o ->
             val ink by animateColorAsState(if (i == chosen) OnAmber else Ink, label = "text")
@@ -202,22 +227,25 @@ fun Choices(options: List<String>, chosen: Int, modifier: Modifier = Modifier, e
 @Composable
 fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val fill by animateColorAsState(if (on) Amber else Card, label = "chip")
-    val edge by animateColorAsState(if (on) Amber else Line, label = "chip")
+    val edge by animateColorAsState(if (on) Accent else Line, label = "chip")
+    val ink by animateColorAsState(if (on) OnAmber else Ink, label = "chip")
     Box(
-        modifier.clip(CircleShape).background(fill).border(1.dp, edge, CircleShape).clickable(onClick = onClick).semantics { role = Role.Tab; selected = on }.heightIn(min = 44.dp).padding(horizontal = 18.dp),
+        modifier.clip(CircleShape).background(fill).border(if (on) 1.5.dp else 1.dp, edge, CircleShape).clickable(onClick = onClick).semantics { role = Role.Tab; selected = on }.heightIn(min = 44.dp).padding(horizontal = 18.dp),
         Alignment.Center,
-    ) { Text(text, color = if (on) OnAmber else Ink, style = MaterialTheme.typography.labelLarge, maxLines = 1) }
+    ) { Text(text, color = ink, style = MaterialTheme.typography.labelLarge, maxLines = 1) }
 }
 
 @Composable
 fun Big(text: String, modifier: Modifier = Modifier, enabled: Boolean = true, busy: Boolean = false, quiet: Boolean = false, onClick: () -> Unit) {
     val touch = remember { MutableInteractionSource() }
+    val (fill, ink) = if (quiet) Raised to Ink else Amber to OnAmber
     Button(
         onClick, modifier.bounce(touch).heightIn(min = 52.dp), enabled && !busy, RoundedCornerShape(14.dp),
-        if (quiet) ButtonDefaults.buttonColors(containerColor = Raised, contentColor = Ink) else ButtonDefaults.buttonColors(containerColor = Amber, contentColor = OnAmber),
+        // A busy button keeps its colours, so that its words stay easy to read.
+        if (busy) ButtonDefaults.buttonColors(containerColor = fill, contentColor = ink, disabledContainerColor = fill, disabledContentColor = ink) else ButtonDefaults.buttonColors(containerColor = fill, contentColor = ink),
         interactionSource = touch,
     ) {
-        AnimatedVisibility(busy) { CircularProgressIndicator(Modifier.padding(end = 10.dp).size(18.dp), Soft, 2.dp) }
+        AnimatedVisibility(busy) { CircularProgressIndicator(Modifier.padding(end = 10.dp).size(18.dp), ink, 2.dp) }
         Text(text, style = MaterialTheme.typography.labelLarge)
     }
 }
@@ -235,7 +263,8 @@ fun Empty(icon: ImageVector, title: String, text: String, button: String? = null
 
 @Composable
 fun Note(text: String, modifier: Modifier = Modifier, color: Color = Accent, icon: ImageVector? = null, onClick: (() -> Unit)? = null) = Row(
-    modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(color.copy(alpha = .12f)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(14.dp),
+    // Problems are read out by a screen reader when they appear.
+    modifier.fillMaxWidth().then(if (color == Bad) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier).clip(RoundedCornerShape(14.dp)).background(color.copy(alpha = .12f)).then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier).padding(14.dp),
     verticalAlignment = Alignment.CenterVertically,
 ) {
     if (icon != null) { Icon(icon, null, Modifier.size(22.dp), color); Spacer(Modifier.width(12.dp)) }

@@ -9,11 +9,12 @@ android {
     defaultConfig {
         applicationId = "app.cctvmanager"
         minSdk = 29
+        // With 37, Android asks the user before an app may reach devices on the Wi-Fi (ACCESS_LOCAL_NETWORK). Ask for it before the first search then.
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.1"
     }
-    // A release is signed with your own key when these are set; otherwise with the test key, which is fine for your own phone.
+    // A release is signed with your own key when these are set; otherwise it is not signed, so that nobody publishes one with the test key by accident. For your own phone, use a debug build.
     val store = System.getenv("CCTV_MANAGER_KEYSTORE")
     if (store != null) signingConfigs.create("own") {
         storeFile = file(store)
@@ -29,7 +30,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "rules.pro")
-            signingConfig = signingConfigs.getByName(if (store != null) "own" else "debug")
+            signingConfig = if (store != null) signingConfigs.getByName("own") else null
         }
     }
     compileOptions {
@@ -37,6 +38,8 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true }
+    // A list of libraries that only Google can read. CREDITS.txt names them for everybody.
+    dependenciesInfo { includeInApk = false; includeInBundle = false }
 }
 
 kotlin {
